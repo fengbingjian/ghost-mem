@@ -1,0 +1,2 @@
+{"type":"user","uuid":"feb702a6-a1cc-4cc0-8d0a-c4829dc1757e","timestamp":"2026-12-22T03:18:00.000Z","message":{"role":"user","content":[{"type":"text","text":"Claude transcript user turn"}]}}
+{"type":"assistant","uuid":"d2eab090-67ec-4c6a-8539-bdd443237242","timestamp":"2026-12-22T03:19:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Claude transcript assistant turn"}]}}

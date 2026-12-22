@@ -1,0 +1,31 @@
+{
+  "claude-code": {
+    "session_id": "a235ba38-543e-44de-b419-f6635a8cbc38",
+    "cwd": "/workspace/project",
+    "transcript_path": "/home/demo/.claude/projects/project/a235ba38-543e-44de-b419-f6635a8cbc38.jsonl",
+    "hook_event_name": "Stop",
+    "permission_mode": "default",
+    "stop_hook_active": false,
+    "last_assistant_message": "The build completed."
+  },
+  "gemini-cli": {
+    "session_id": "0f62ad67-3c78-469f-8bb6-82f307b12bdc",
+    "cwd": "/workspace/project",
+    "transcript_path": "/home/demo/.gemini/tmp/project/chats/session-demo.json",
+    "hook_event_name": "AfterAgent",
+    "timestamp": "2026-12-22T03:20:00Z",
+    "prompt": "Can you check the build?",
+    "prompt_response": "The build completed."
+  },
+  "codex-cli": {
+    "session_id": "01941f29-81d5-7b7e-9589-4c8c6d921bc1",
+    "turn_id": "01941f29-86ec-7028-99dd-f01d9e984dbf",
+    "cwd": "/workspace/project",
+    "transcript_path": "/home/demo/.codex/sessions/2026/12/22/rollout-demo.jsonl",
+    "hook_event_name": "Stop",
+    "model": "codex",
+    "permission_mode": "default",
+    "stop_hook_active": false,
+    "last_assistant_message": "The build completed."
+  }
+}

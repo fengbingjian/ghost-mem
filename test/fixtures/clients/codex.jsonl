@@ -1,0 +1,3 @@
+{"timestamp":"2026-12-22T03:18:00.000Z","type":"session_meta","payload":{"id":"01941f29-81d5-7b7e-9589-4c8c6d921bc1","cwd":"/workspace/project","originator":"codex_cli_rs","source":"cli"}}
+{"timestamp":"2026-12-22T03:18:10.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex transcript user turn"}]}}
+{"timestamp":"2026-12-22T03:19:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex transcript assistant turn"}]}}

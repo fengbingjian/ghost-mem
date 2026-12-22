@@ -1,0 +1,10 @@
+{
+  "sessionId": "0f62ad67-3c78-469f-8bb6-82f307b12bdc",
+  "projectHash": "demo",
+  "startTime": "2026-12-22T03:18:00.000Z",
+  "lastUpdated": "2026-12-22T03:19:00.000Z",
+  "messages": [
+    { "id": "83e87592-9143-45bc-a430-4ae9d51fdbf5", "timestamp": "2026-12-22T03:18:00.000Z", "type": "user", "content": [{ "text": "Gemini transcript user turn" }] },
+    { "id": "86668700-4d4a-49fd-acd8-eec6f372368a", "timestamp": "2026-12-22T03:19:00.000Z", "type": "gemini", "content": "Gemini transcript assistant turn" }
+  ]
+}

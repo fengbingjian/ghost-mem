@@ -1,0 +1,10 @@
+# Other Codex settings must survive init and uninstall verbatim.
+model = "test-model"
+notes = """
+[mcp_servers.ghostmem]
+command = "this is an example inside a string"
+"""
+
+[mcp_servers."other-server"]
+command = "/usr/bin/env"
+args = ["node", "existing.js"]
