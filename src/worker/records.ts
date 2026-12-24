@@ -6,6 +6,7 @@ import type { IngestRequest } from './jobs.js'
 
 export interface Source extends Cursor {
   id: string
+  machine_id: string
   project_id: string
   session_id: string
   generation: number
@@ -15,6 +16,7 @@ export interface Source extends Cursor {
 
 export interface Session {
   id: string
+  machine_id: string
   project_id: string
   cwd: string
   session_revision: number
@@ -39,9 +41,9 @@ export function sourceRecord(
   return db
     .prepare(
       `SELECT * FROM transcript_sources
-    WHERE source_agent = ? AND external_session_id = ? AND source_path = ?`,
+    WHERE machine_id = ? AND source_agent = ? AND external_session_id = ? AND source_path = ?`,
     )
-    .get(request.source, request.externalSessionId, path) as unknown as
+    .get(request.machineId, request.source, request.externalSessionId, path) as unknown as
     Source | undefined
 }
 
@@ -129,8 +131,8 @@ function reconcile(
   }
 
   const insert = db.prepare(`INSERT INTO session_turns
-    (session_id, generation, id, turn_index, external_event_id, role, provenance, content, tool_summary, content_hash, search_text, ts)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    (session_id, machine_id, generation, id, turn_index, external_event_id, role, provenance, content, tool_summary, content_hash, search_text, ts)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   const update =
     db.prepare(`UPDATE session_turns SET generation = ?, role = ?, provenance = ?, content = ?,
     tool_summary = ?, content_hash = ?, search_text = ? WHERE id = ?`)
@@ -188,6 +190,7 @@ function reconcile(
       const index = nextIndex++
       insert.run(
         session.id,
+        session.machine_id,
         generation,
         id,
         index,
@@ -235,22 +238,24 @@ export function saveTranscript(
   if (sameObservation(prior, transcript)) return
   const ts = now()
   db.prepare(
-    `INSERT INTO sessions (id, source_agent, external_session_id, project_id, cwd, started_at, last_event_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source_agent, external_session_id, project_id) DO NOTHING`,
+    `INSERT INTO sessions (id, source_agent, external_session_id, project_id, machine_id, cwd, started_at, last_event_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source_agent, external_session_id, project_id, machine_id) DO NOTHING`,
   ).run(
     uuid(),
     request.source,
     request.externalSessionId,
     request.projectId,
+    request.machineId,
     request.cwd,
     request.ts,
     request.ts,
   )
   const session = db
     .prepare(
-      'SELECT * FROM sessions WHERE source_agent = ? AND external_session_id = ? AND project_id = ?',
+      'SELECT * FROM sessions WHERE machine_id = ? AND source_agent = ? AND external_session_id = ? AND project_id = ?',
     )
     .get(
+      request.machineId,
       request.source,
       request.externalSessionId,
       request.projectId,
@@ -263,13 +268,11 @@ export function saveTranscript(
     transcript,
     prior,
   )
-  const lastEvent =
-    transcript.turns.findLast((turn) => turn.eventId)?.eventId ?? null
   const cursor = transcript.cursor
   if (prior) {
     db.prepare(
       `UPDATE transcript_sources SET file_identity = ?, generation = ?, byte_offset = ?,
-      anchor_hash = ?, chunk_hashes_json = ?, last_size = ?, last_event_id = COALESCE(?, last_event_id),
+      anchor_hash = ?, chunk_hashes_json = ?, last_size = ?,
       sequence_json = ?, cursor_version = cursor_version + 1, last_observed_at = ?, updated_at = ? WHERE id = ?`,
     ).run(
       cursor.file_identity,
@@ -278,7 +281,6 @@ export function saveTranscript(
       cursor.anchor_hash,
       cursor.chunk_hashes_json,
       cursor.last_size,
-      lastEvent,
       JSON.stringify(sequence),
       ts,
       ts,
@@ -286,12 +288,13 @@ export function saveTranscript(
     )
   } else {
     db.prepare(
-      `INSERT INTO transcript_sources (id, session_id, source_agent, external_session_id, project_id,
+      `INSERT INTO transcript_sources (id, session_id, machine_id, source_agent, external_session_id, project_id,
       source_path, format, file_identity, generation, byte_offset, anchor_hash, chunk_hashes_json, last_size,
-      last_event_id, sequence_json, cursor_version, last_observed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      sequence_json, cursor_version, last_observed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
     ).run(
       uuid(),
       session.id,
+      request.machineId,
       request.source,
       request.externalSessionId,
       request.projectId,
@@ -303,7 +306,6 @@ export function saveTranscript(
       cursor.anchor_hash,
       cursor.chunk_hashes_json,
       cursor.last_size,
-      lastEvent,
       JSON.stringify(sequence),
       ts,
       ts,

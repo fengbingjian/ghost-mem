@@ -1,10 +1,18 @@
-import { allowed, type Context } from './access.js'
-import { snapshot } from './config.js'
+import { allowed, linkedCore, linkedCoreRow, type ScopeContext } from './access.js'
+import { directLinkedProjects, effectiveTemplateIds, groupMembers, snapshot, type Project } from './config.js'
 import { identities, transaction, type DB } from './db.js'
+import { loadMachine } from './machine.js'
+import { detectMachineLocal, visibleMemory, visibleMemoryRow, visibleSessionRow } from './locality.js'
 import { redact } from './security/redact.js'
 import { hash, now, uuid, fault } from './util.js'
+import { categoryIds, coreCategory, normalizeTopic, diagnoseTopic, type Category } from './taxonomy.js'
+import { projectedMemoryPaths } from './projection/render.js'
+import { buildFtsQuery, coreCategorySearchText, tokenizeForFtsIndex } from './search-text.js'
+import { assertImportReady } from './bundle/recovery.js'
+export { buildFtsQuery, tokenizeForFtsIndex } from './search-text.js'
 
-type Scope = 'project' | 'group' | 'global'
+type Scope = 'project' | 'group' | 'global' | 'template'
+type SearchScope = Scope | 'linked'
 type Tier = 'core' | 'episodic'
 type Args = Record<string, any>
 
@@ -13,6 +21,7 @@ type MemoryFields = {
   content: string
   summary: string
   category: string
+  topic: string | null
   tags: string
 }
 type MemoryRow = MemoryFields & {
@@ -34,6 +43,9 @@ type MemoryRow = MemoryFields & {
   fingerprint: string
   created_at: string
   updated_at: string
+  locality: 'portable' | 'machine'
+  machine_id: string | null
+  version: number
 }
 
 type NewMemory = MemoryFields & {
@@ -47,78 +59,94 @@ type NewMemory = MemoryFields & {
   extractor_version?: string
   evidence_json?: string
   supersedes_id?: string
-  approved_by?: 'human'
-}
-
-const cjkRun =
-  /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}ー]+)/u
-const words = /[\p{L}\p{M}\p{N}]+/gu
-
-function tokens(text: string, indexing: boolean): string[] {
-  const output: string[] = []
-  for (const word of text.normalize('NFC').match(words) ?? []) {
-    for (const [position, part] of word.split(cjkRun).entries()) {
-      if (!part) continue
-      if (position % 2 === 0) {
-        output.push(part)
-        continue
-      }
-      const chars = [...part]
-      if (chars.length === 1) output.push(chars[0])
-      else {
-        for (let i = 1; i < chars.length; i++)
-          output.push(chars[i - 1] + chars[i])
-        if (indexing) for (const char of chars) output.push(char)
-      }
-    }
-  }
-  return output
-}
-
-export function tokenizeForFtsIndex(text: string): string {
-  return tokens(text, true).join(' ')
-}
-
-function buildFtsQuery(query: string): string {
-  const unique = new Set(tokens(query, false))
-  if (unique.size > 128)
-    throw new Error('Search query exceeds 128 distinct terms')
-  return [...unique].map((token) => `"${token}"`).join(' AND ')
+  approved_by?: 'human' | 'user_explicit' | 'agent_auto'
+  confidence?: number
+  locality?: 'portable' | 'machine'
+  machine_id?: string | null
+  version?: number
 }
 
 function denied(): never {
   throw new Error('denied: object or scope is unavailable in this context')
 }
 
-function scopeWritable(ctx: Context, type: Scope, id: string): boolean {
+function scopeWritable(ctx: ScopeContext, type: Scope, id: string): boolean {
   return type === 'global' ? id === 'global' : allowed(ctx, type, id)
 }
 
-function selectWriteScope(ctx: Context, type: Scope, given?: string): string {
-  if (type !== 'global' && type !== 'group' && type !== 'project') denied()
-  const defaults = {
-    project: ctx.project.id,
-    group: ctx.project.groups.length === 1 ? ctx.project.groups[0] : undefined,
-    global: 'global',
+function humanScopeWritable(ctx: ScopeContext, type: Scope, id: string): boolean {
+  if (type === 'global') return id === 'global'
+  if (type === 'group') return ctx.snap.config.groups.some((group) => group.id === id)
+  if (type === 'project') return ctx.snap.config.projects.some((project) => project.id === id)
+  if (type === 'template') return ctx.snap.config.templates.some((template) => template.id === id)
+  return false
+}
+
+function scopeAccessible(ctx: ScopeContext, type: Scope, id: string, human: boolean): boolean {
+  return human ? humanScopeWritable(ctx, type, id) : allowed(ctx, type, id)
+}
+
+function selectWriteScope(ctx: ScopeContext, type: Scope, given: string | undefined, human: boolean): string {
+  if (type !== 'global' && type !== 'group' && type !== 'project' && type !== 'template') denied()
+  if (!human) {
+    if (!ctx.project || type === 'template') denied()
+    const defaults = {
+      project: ctx.project.id,
+      group: ctx.project.groups.length === 1 ? ctx.project.groups[0] : undefined,
+      global: 'global',
+    }
+    const id = given ?? defaults[type]
+    if (!id || !scopeWritable(ctx, type, id)) denied()
+    return id
   }
-  const id = given ?? defaults[type]
-  if (!id || !scopeWritable(ctx, type, id)) denied()
+  const defaultId = type === 'project'
+    ? ctx.project?.id
+    : type === 'group'
+      ? (ctx.project && ctx.project.groups.length === 1 ? ctx.project.groups[0] : undefined)
+      : type === 'global' ? 'global' : undefined
+  const id = given ?? defaultId
+  if (!id || !humanScopeWritable(ctx, type, id))
+    throw new Error('Target scope is unavailable')
   return id
 }
 
-function memoryFields(args: Args, previous?: MemoryFields): MemoryFields {
+function resolveTargetScope(ctx: ScopeContext, old: MemoryRow, args: Args): { scopeType: Scope; scopeId: string } {
+  if (args.scope_type === undefined && args.scope_id === undefined)
+    return { scopeType: old.scope_type, scopeId: old.scope_id }
+  const scopeType = args.scope_type ?? old.scope_type
+  let scopeId = args.scope_id
+  if (scopeId === undefined) {
+    if (scopeType === 'global') scopeId = 'global'
+    else if (scopeType === old.scope_type) scopeId = old.scope_id
+    else if (scopeType === 'project') scopeId = ctx.project?.id
+  }
+  if (typeof scopeId !== 'string' || !humanScopeWritable(ctx, scopeType, scopeId))
+    throw new Error('Target scope is unavailable')
+  return { scopeType, scopeId }
+}
+
+function writeTopic(raw: unknown): string | null {
+  const topic = normalizeTopic(raw)
+  return topic ? normalizeTopic(redact(topic)) : null
+}
+
+function memoryFields(args: Args, tier: Tier, previous?: MemoryFields): MemoryFields {
   const title = args.title === undefined ? previous?.title : redact(args.title)
   const content =
     args.content === undefined ? previous?.content : redact(args.content)
-  const category =
-    args.category === undefined ? previous?.category : redact(args.category)
+  const category = tier === 'core'
+    ? coreCategory(args.category === undefined ? previous?.category ?? 'conventions' : args.category)
+    : args.category === undefined ? (previous?.category ?? 'general') : redact(args.category)
+  const topic = args.topic === undefined ? (previous?.topic ?? null) : writeTopic(args.topic)
   if (!title?.trim() || !content?.trim() || !category?.trim()) {
     throw new Error('Memory title, content and category are required')
   }
+  if (tier === 'episodic' && topic) throw Error('Topics apply to core memories')
   return {
     title,
     content,
     category,
+    topic,
     summary:
       args.summary === undefined
         ? (previous?.summary ?? '')
@@ -130,36 +158,44 @@ function memoryFields(args: Args, previous?: MemoryFields): MemoryFields {
   }
 }
 
-function fingerprint(content: string): string {
+export function fingerprint(content: string): string {
   return hash(
     content.normalize('NFC').trim().replace(/\s+/gu, ' ').toLowerCase(),
   )
 }
 
-function searchText(fields: MemoryFields): string {
-  return tokenizeForFtsIndex(
-    [
-      fields.title,
-      fields.summary,
-      fields.content,
-      fields.category,
-      fields.tags,
-    ].join('\n'),
-  )
+export function searchText(fields: MemoryFields, tier: Tier): string {
+  const terms = tokenizeForFtsIndex([
+    fields.title, fields.summary, fields.content, fields.category, fields.topic, fields.tags,
+  ].join('\n'))
+  return tier === 'core' ? `${terms} ${coreCategorySearchText(fields.category)}` : terms
 }
 
-const memoryColumns = `id, scope_type, scope_id, tier, category, memory_kind, title, summary, content, tags,
+const memoryColumns = `id, scope_type, scope_id, tier, category, topic, memory_kind, title, summary, content, tags,
   source, source_session_id, extractor_version, evidence_json, confidence, status, superseded_by, supersedes_id,
-  approved_by, approved_at, fingerprint, created_at, updated_at`
+  approved_by, approved_at, fingerprint, created_at, updated_at, locality, machine_id, version`
 const qualifiedMemoryColumns = memoryColumns.replace(/\w+/g, 'm.$&')
 
+function machineId(): string { return loadMachine().machine_id }
 function getMemory(db: DB, id: string): MemoryRow | undefined {
   return db
     .prepare(`SELECT ${memoryColumns} FROM memories WHERE id = ?`)
     .get(id) as MemoryRow | undefined
 }
 
+function visibleGet(db: DB, id: string, machine = machineId()): MemoryRow | undefined {
+  const row = getMemory(db, id)
+  return row && visibleMemoryRow(row, machine) ? row : undefined
+}
+
+function writeResult(db: DB, ctx: ScopeContext, row: MemoryRow) {
+  const result = memoryResult(db, ctx, row)
+  const warning = row.tier === 'core' ? diagnoseTopic(row.topic) : null
+  return warning ? { ...result, topic_warning: warning } : result
+}
+
 function memoryResult(
+  db: DB, ctx: ScopeContext,
   {
     content,
     fingerprint: _fingerprint,
@@ -169,23 +205,61 @@ function memoryResult(
   }: MemoryRow,
   compact = false,
 ) {
+  const machine = machineId()
+  const sourceVisible = !fields.source_session_id || Boolean(db.prepare('SELECT machine_id FROM sessions WHERE id=?').get(fields.source_session_id) && (db.prepare('SELECT machine_id FROM sessions WHERE id=?').get(fields.source_session_id) as {machine_id:string}).machine_id === machine)
+  const safeEvidence = sourceVisible && visibleMemoryRow(fields, machine) ? evidence_json : '[]'
+  const visibleSupersedes = fields.supersedes_id ? visibleGet(db, fields.supersedes_id, machine)?.id ?? null : null
+  const visibleSupersededBy = fields.superseded_by ? visibleGet(db, fields.superseded_by, machine)?.id ?? null : null
+  const result = {
+    ...fields,
+    supersedes_id: visibleSupersedes, superseded_by: visibleSupersededBy,
+  }
   return compact
     ? {
-        ...fields,
+        ...result,
         summary: (fields.summary || content).slice(0, 240),
         tags: JSON.parse(tags),
       }
     : {
-        ...fields,
+        ...result,
         content,
         tags: JSON.parse(tags),
-        evidence: JSON.parse(evidence_json),
+        evidence: JSON.parse(safeEvidence),
       }
 }
 
-function writeWithConfig<T>(db: DB, ctx: Context, write: () => T): T {
+function linkedMemoryResult(row: MemoryRow, source: Project, compact: boolean) {
+  const category = coreCategory(row.category)
+  return {
+    id: row.id, scope_type: 'project' as const, scope_id: row.scope_id,
+    tier: 'core' as const, status: 'active' as const, memory_kind: row.memory_kind,
+    title: row.title, category, topic: row.topic, tags: JSON.parse(row.tags),
+    summary: compact ? (row.summary || row.content).slice(0, 240) : row.summary,
+    ...(compact ? {} : { content: row.content }),
+    locality: row.locality, created_at: row.created_at, updated_at: row.updated_at,
+    access_via: 'linked' as const, linked_from_project_id: source.id,
+    linked_from_project_name: source.name, read_only: true as const,
+  }
+}
+
+export function projectCoreStats(db: DB | undefined, projectIds: string[], machine: string) {
+  const stats = new Map(projectIds.map((id) => [id, { core_count: 0, portable_count: 0, machine_count: 0, topic_count: 0 }]))
+  if (!db || !projectIds.length) return stats
+  const visible = visibleMemory(machine)
+  const rows = db.prepare(`SELECT m.scope_id, count(*) AS core_count,
+      count(*) FILTER (WHERE m.locality='portable') AS portable_count,
+      count(*) FILTER (WHERE m.locality='machine') AS machine_count, count(DISTINCT m.topic) AS topic_count
+    FROM memories m WHERE ${linkedCore} AND ${visible.sql}
+      AND m.scope_id IN (SELECT value FROM json_each(?)) GROUP BY m.scope_id`)
+    .all(...visible.params, JSON.stringify(projectIds)) as { scope_id: string; core_count: number; portable_count: number; machine_count: number; topic_count: number }[]
+  for (const { scope_id, ...counts } of rows) stats.set(scope_id, counts)
+  return stats
+}
+
+function writeWithConfig<T>(db: DB, ctx: ScopeContext, write: () => T): T {
   fault('memory-before-write')
   return transaction(db, () => {
+    assertImportReady(db)
     if (snapshot().hash !== ctx.snap.hash)
       throw new Error(
         'config conflict while waiting for the memory write. Retry the request.',
@@ -198,27 +272,35 @@ function writeWithConfig<T>(db: DB, ctx: Context, write: () => T): T {
   })
 }
 
-function changedCore(db: DB): void {
+export function changedCore(db: DB): void {
   db.exec(
     "UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'memory_revision'",
   )
 }
 
-function overwriteFields(db: DB, id: string, fields: MemoryFields): MemoryRow {
+function parseConfidence(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1)
+    throw new Error('Confidence must be a number between 0 and 1')
+  return raw
+}
+
+function overwriteFields(db: DB, id: string, fields: MemoryFields, confidence?: number): MemoryRow {
   db.prepare(
-    `UPDATE memories SET title = ?, summary = ?, content = ?, category = ?, tags = ?, content_hash = ?,
-    fingerprint = ?, search_text = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE memories SET title = ?, summary = ?, content = ?, category = ?, topic = ?, tags = ?, confidence = COALESCE(?, confidence), content_hash = ?,
+    fingerprint = ?, search_text = ?, updated_at = ?, version = version + 1 WHERE id = ?`,
   ).run(
     fields.title,
     fields.summary,
     fields.content,
     fields.category,
+    fields.topic,
     fields.tags,
+    confidence ?? null,
     hash(fields.content),
     fingerprint(fields.content),
-    searchText(fields),
-    now(),
-    id,
+    searchText(fields, 'episodic'),
+    now(), id,
   )
   return getMemory(db, id)!
 }
@@ -228,29 +310,26 @@ function rejected(
   scope: Scope,
   scopeId: string,
   print: string,
+  locality: 'portable'|'machine',
 ): boolean {
-  return (
-    db
-      .prepare(
-        'SELECT 1 FROM rejected_fingerprints WHERE scope_type = ? AND scope_id = ? AND fingerprint = ?',
-      )
-      .get(scope, scopeId, print) !== undefined
-  )
+  const machine = locality === 'machine' ? machineId() : ''
+  return db.prepare('SELECT 1 FROM rejected_fingerprints WHERE scope_type=? AND scope_id=? AND locality=? AND machine_key=? AND fingerprint=?').get(scope, scopeId, locality, machine, print) !== undefined
 }
 
 function insertMemory(db: DB, row: NewMemory): MemoryRow {
   const id = uuid()
   const ts = now()
   const print = fingerprint(row.content)
+  const rowLocality = row.locality ?? 'portable'
   if (row.status === 'candidate') {
-    if (rejected(db, row.scope_type, row.scope_id, print))
+    if (rejected(db, row.scope_type, row.scope_id, print, rowLocality))
       throw new Error('Memory proposal has already been rejected')
     const pending = db
       .prepare(
         `SELECT ${memoryColumns} FROM memories
-      WHERE scope_type = ? AND scope_id = ? AND fingerprint = ? AND status = 'candidate'`,
+      WHERE scope_type = ? AND scope_id = ? AND locality = ? AND COALESCE(machine_id,'') = ? AND fingerprint = ? AND status = 'candidate'`,
       )
-      .get(row.scope_type, row.scope_id, print) as MemoryRow | undefined
+      .get(row.scope_type, row.scope_id, rowLocality, rowLocality === 'machine' ? machineId() : '', print) as MemoryRow | undefined
     if (pending) {
       if (
         pending.supersedes_id === (row.supersedes_id ?? null) &&
@@ -258,6 +337,7 @@ function insertMemory(db: DB, row: NewMemory): MemoryRow {
         pending.content === row.content &&
         pending.summary === row.summary &&
         pending.category === row.category &&
+        pending.topic === row.topic &&
         pending.tags === row.tags
       )
         return pending
@@ -268,16 +348,17 @@ function insertMemory(db: DB, row: NewMemory): MemoryRow {
   }
   db.prepare(
     `INSERT INTO memories
-    (id, scope_type, scope_id, tier, category, memory_kind, title, summary, content, tags, source, source_session_id,
-      extractor_version, evidence_json, status, supersedes_id, approved_by, approved_at, content_hash, fingerprint,
-      search_text, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    (id, scope_type, scope_id, tier, category, topic, memory_kind, title, summary, content, tags, source, source_session_id,
+      extractor_version, evidence_json, confidence, status, supersedes_id, approved_by, approved_at, content_hash, fingerprint,
+      search_text, created_at, updated_at, locality, machine_id, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     row.scope_type,
     row.scope_id,
     row.tier,
     row.category,
+    row.topic,
     row.memory_kind ?? 'note',
     row.title,
     row.summary,
@@ -287,112 +368,211 @@ function insertMemory(db: DB, row: NewMemory): MemoryRow {
     row.source_session_id ?? null,
     row.extractor_version ?? null,
     row.evidence_json ?? '[]',
+    row.confidence ?? 1.0,
     row.status,
     row.supersedes_id ?? null,
     row.approved_by ?? null,
     row.approved_by ? ts : null,
     hash(row.content),
     print,
-    searchText(row),
+    searchText(row, row.tier),
     ts,
     ts,
+    rowLocality,
+    rowLocality === 'machine' ? machineId() : null,
+    row.version ?? 1,
   )
   if (row.tier === 'core' && row.status === 'active') changedCore(db)
   return getMemory(db, id)!
 }
 
-function save(db: DB, ctx: Context, args: Args, human: boolean) {
-  if (args.tier !== 'core' && args.tier !== 'episodic')
+export function seedTemplateMemories(db: DB, seeds: { id: string; category: Category; memories: readonly { title: string; content: string }[] }[]) {
+  if (!seeds.length) return
+  transaction(db, () => {
+    assertImportReady(db)
+    for (const { id, category, memories } of seeds) {
+      for (const memory of memories) {
+        insertMemory(db, {
+          ...memoryFields({ ...memory, category }, 'core'),
+          scope_type: 'template', scope_id: id, tier: 'core', status: 'active',
+          source: 'manual', memory_kind: 'rule', approved_by: 'human',
+        })
+      }
+    }
+  })
+}
+
+function topicIsNew(db: DB, scopeType: Scope, scopeId: string, topic: string | null): boolean {
+  if (!topic) return false
+  return !db.prepare(`SELECT 1 FROM memories
+    WHERE scope_type=? AND scope_id=? AND tier='core' AND status='active' AND topic=?
+      AND (locality='portable' OR (locality='machine' AND machine_id=?)) LIMIT 1`)
+    .get(scopeType, scopeId, topic, machineId())
+}
+
+function coreApproval(db: DB, ctx: ScopeContext, args: Args, human: boolean, fields: MemoryFields,
+  scopeType: Scope, scopeId: string, previous?: MemoryRow) {
+  if (human) return { status: 'active', approved_by: 'human' } as const
+  const policy = ctx.snap.config.scopes.core_approval
+  const confidence = args.confidence
+  const review = args.needs_review === true || args.user_confirmed === false || (confidence !== undefined && confidence < 0.7)
+  if (review || policy === 'none') return { status: 'candidate' } as const
+  if (policy !== 'agent') {
+    const preference = fields.category === 'preferences' && (!previous || previous.category === 'preferences')
+    if (args.user_confirmed !== true || (policy === 'preferences' && !preference) ||
+        topicIsNew(db, scopeType, scopeId, fields.topic)) return { status: 'candidate' } as const
+  }
+  return { status: 'active', approved_by: args.user_confirmed === true ? 'user_explicit' : 'agent_auto' } as const
+}
+
+function save(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  const scopeId = selectWriteScope(ctx, args.scope_type, args.scope_id, human)
+  const tier = args.tier ?? (args.scope_type === 'template' ? 'core' : undefined)
+  if (tier !== 'core' && tier !== 'episodic')
     throw new Error('Invalid memory tier')
   if (args.status !== undefined) denied()
-  const scopeId = selectWriteScope(ctx, args.scope_type, args.scope_id)
-  if (args.tier === 'episodic' && args.scope_type !== 'project') denied()
-  const active =
-    human ||
-    args.tier === 'episodic' ||
-    (args.scope_type === 'project' &&
-      ctx.snap.config.scopes.allow_mcp_direct_project_core)
-  return writeWithConfig(db, ctx, () =>
-    memoryResult(
+  const locality = args.locality ?? 'portable'
+  if (locality !== 'portable' && locality !== 'machine') throw Error('Invalid memory locality')
+  if (args.machine_id !== undefined) denied()
+  if (tier === 'episodic' && args.scope_type !== 'project') denied()
+  const confidence = parseConfidence(args.confidence)
+  const fields = memoryFields(args, tier)
+  return writeWithConfig(db, ctx, () => {
+    const approval = tier === 'core'
+      ? coreApproval(db, ctx, args, human, fields, args.scope_type, scopeId)
+      : { status: 'active' as const }
+    return writeResult(db, ctx,
       insertMemory(db, {
-        ...memoryFields(args),
+        ...fields,
         scope_type: args.scope_type,
         scope_id: scopeId,
-        tier: args.tier,
-        status: active ? 'active' : 'candidate',
+        tier,
+        confidence,
+        ...approval,
         source: human ? 'manual' : 'mcp',
-        approved_by: human && args.tier === 'core' ? 'human' : undefined,
+        locality,
       }),
-    ),
-  )
+    )
+  })
 }
 
 function replaceCore(db: DB, old: MemoryRow, nextId: string, ts: string): void {
   const result = db
     .prepare(
-      "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND status = 'active'",
+      "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ?, version = version + 1 WHERE id = ? AND status = 'active'",
     )
     .run(nextId, ts, old.id)
   if (!result.changes) throw new Error('The core memory has already changed')
 }
 
-function update(db: DB, ctx: Context, args: Args, human: boolean) {
-  if (args.status !== undefined && (!human || args.status !== 'archived'))
-    denied()
+function update(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  if (args.status !== undefined && (!human || args.status !== 'archived')) denied()
+  if (args.machine_id !== undefined) denied()
+  if (!human && (args.scope_type !== undefined || args.scope_id !== undefined)) denied()
   return writeWithConfig(db, ctx, () => {
-    const old = getMemory(db, args.id)
-    if (!old || !allowed(ctx, old.scope_type, old.scope_id)) denied()
-    if (old.status !== 'active')
-      throw new Error('Only active memories can be updated')
+    const old = visibleGet(db, args.id)
+    if (!old || (!human && old.scope_type === 'template') || !scopeAccessible(ctx, old.scope_type, old.scope_id, human)) denied()
+    if (old.status !== 'active') throw new Error('Only active memories can be updated')
+    if (args.expectedVersion !== undefined && old.version !== args.expectedVersion) throw Object.assign(Error('memory conflict: version changed'), { code: 'CONFLICT' })
     if (old.tier === 'episodic' && old.scope_type !== 'project') denied()
-    if (args.status === 'archived') {
-      if (
-        ['title', 'summary', 'content', 'category', 'tags'].some(
-          (key) => args[key] !== undefined,
-        )
-      ) {
-        throw new Error('Archive and content edits must be made separately')
+    const targetScope = human
+      ? resolveTargetScope(ctx, old, args)
+      : { scopeType: old.scope_type, scopeId: old.scope_id }
+    const movingScope = targetScope.scopeType !== old.scope_type || targetScope.scopeId !== old.scope_id
+    const targetLocality = args.locality ?? old.locality
+    if (targetLocality !== 'portable' && targetLocality !== 'machine') throw Error('Invalid memory locality')
+    if (targetLocality !== old.locality && !human) denied()
+    if (old.memory_kind === 'session_summary' && targetLocality !== old.locality)
+      throw Error('Cannot change the locality of a session summary')
+    const ts = now()
+    if (movingScope) {
+      if (args.status === 'archived') throw new Error('Archive and scope moves must be made separately')
+      const tier: Tier = targetScope.scopeType === 'project' ? old.tier : 'core'
+      if (old.tier === 'episodic' && tier === 'core') {
+        if (old.memory_kind === 'session_summary') throw Error('Cannot promote a session summary to core')
+        coreCategory(args.category)
       }
-      db.prepare(
-        "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?",
-      ).run(now(), old.id)
+      const fields = memoryFields(args, tier, old)
+      const leavingProject = old.scope_type === 'project' && (targetScope.scopeType !== 'project' || targetScope.scopeId !== old.scope_id)
+      const stripEvidence = targetLocality === 'portable' || leavingProject
+      const moved = insertMemory(db, {
+        ...fields,
+        scope_type: targetScope.scopeType,
+        scope_id: targetScope.scopeId,
+        tier,
+        memory_kind: old.memory_kind,
+        source: 'manual',
+        status: 'active',
+        locality: targetLocality,
+        machine_id: targetLocality === 'machine' ? machineId() : null,
+        approved_by: 'human',
+        supersedes_id: undefined,
+        source_session_id: stripEvidence ? undefined : old.source_session_id ?? undefined,
+        evidence_json: stripEvidence ? '[]' : old.evidence_json,
+      })
+      const archived = db.prepare("UPDATE memories SET status='archived',updated_at=?,version=version+1 WHERE id=? AND status='active'").run(ts, old.id)
+      if (!archived.changes) throw new Error('Memory changed during move')
       if (old.tier === 'core') changedCore(db)
-      return memoryResult(getMemory(db, old.id)!)
+      return writeResult(db, ctx, moved)
     }
-    const fields = memoryFields(args, old)
-    if (
-      Object.entries(fields).every(
-        ([key, value]) => old[key as keyof MemoryFields] === value,
-      )
-    )
-      return memoryResult(old)
-    if (old.tier === 'episodic')
-      return memoryResult(overwriteFields(db, old.id, fields))
+    if (targetLocality !== old.locality) {
+      const fields = memoryFields(args, old.tier, old)
+      const copy = insertMemory(db, {
+        ...fields, scope_type: old.scope_type, scope_id: old.scope_id, tier: old.tier,
+        memory_kind: old.memory_kind, source: 'manual', status: 'active',
+        locality: targetLocality, machine_id: targetLocality === 'machine' ? machineId() : null,
+        approved_by: 'human', supersedes_id: undefined,
+        source_session_id: targetLocality === 'machine' ? old.source_session_id ?? undefined : undefined,
+        evidence_json: targetLocality === 'machine' ? old.evidence_json : '[]',
+      })
+      if (args.archiveOriginal) {
+        db.prepare("UPDATE memories SET status='archived',updated_at=?,version=version+1 WHERE id=?").run(ts, old.id)
+        if (old.tier === 'core') changedCore(db)
+      }
+      return writeResult(db, ctx, copy)
+    }
+    if (args.status === 'archived') {
+      if (['title','summary','content','category','topic','tags'].some((key) => args[key] !== undefined)) throw new Error('Archive and content edits must be made separately')
+      db.prepare("UPDATE memories SET status='archived',updated_at=?,version=version+1 WHERE id=?").run(now(), old.id)
+      if (old.tier === 'core') changedCore(db)
+      return memoryResult(db, ctx, getMemory(db, old.id)!)
+    }
+    const confidence = parseConfidence(args.confidence)
+    const fields = memoryFields(args, old.tier, old)
+    const confidenceChanged = confidence !== undefined && confidence !== old.confidence
+    if (!confidenceChanged && Object.entries(fields).every(([key, value]) => old[key as keyof MemoryFields] === value))
+      return writeResult(db, ctx, old)
+    if (old.tier === 'episodic') return memoryResult(db, ctx, overwriteFields(db, old.id, fields, confidence))
+    const approval = coreApproval(db, ctx, args, human, fields, old.scope_type, old.scope_id, old)
     const revision = insertMemory(db, {
-      ...fields,
-      scope_type: old.scope_type,
-      scope_id: old.scope_id,
-      tier: 'core',
-      memory_kind: old.memory_kind,
-      source: human ? 'manual' : 'mcp',
-      status: human ? 'active' : 'candidate',
-      supersedes_id: old.id,
-      approved_by: human ? 'human' : undefined,
+      ...fields, scope_type: old.scope_type, scope_id: old.scope_id, tier: 'core',
+      memory_kind: old.memory_kind, source: human ? 'manual' : 'mcp', ...approval,
+      confidence: confidence ?? old.confidence,
+      locality: old.locality, machine_id: old.machine_id, version: old.version + 1, supersedes_id: old.id,
     })
-    if (human) replaceCore(db, old, revision.id, revision.updated_at)
-    return memoryResult(revision)
+    if (approval.status === 'active') replaceCore(db, old, revision.id, revision.updated_at)
+    return writeResult(db, ctx, revision)
   })
 }
 
-function readScope(ctx: Context, scopes?: Scope[]) {
+function readScope(ctx: ScopeContext, scopes?: SearchScope[], human = false, linkedIds: string[] = []) {
   const conditions: string[] = []
   const params: string[] = []
   if (!scopes || scopes.includes('project')) {
-    conditions.push("(m.scope_type = 'project' AND m.scope_id = ?)")
-    params.push(ctx.project.id)
+    if (ctx.project) {
+      conditions.push("(m.scope_type = 'project' AND m.scope_id = ?)")
+      params.push(ctx.project.id)
+    } else if (human && ctx.snap.config.projects.length) {
+      conditions.push("(m.scope_type = 'project' AND m.scope_id IN (SELECT value FROM json_each(?)))")
+      params.push(JSON.stringify(ctx.snap.config.projects.map((project) => project.id)))
+    }
   }
   if (!scopes || scopes.includes('group')) {
-    const groups = ctx.project.groups.filter((id) => allowed(ctx, 'group', id))
+    const groups = ctx.project
+      ? ctx.project.groups.filter((id) => allowed(ctx, 'group', id))
+      : human
+        ? ctx.snap.config.groups.map((group) => group.id)
+        : []
     if (groups.length) {
       conditions.push(
         "(m.scope_type = 'group' AND m.scope_id IN (SELECT value FROM json_each(?)))",
@@ -402,121 +582,149 @@ function readScope(ctx: Context, scopes?: Scope[]) {
   }
   if (
     (!scopes || scopes.includes('global')) &&
-    allowed(ctx, 'global', 'global')
+    (human || allowed(ctx, 'global', 'global'))
   ) {
     conditions.push("(m.scope_type = 'global' AND m.scope_id = 'global')")
   }
+  if (!scopes || scopes.includes('template')) {
+    const templates = ctx.project
+      ? [...effectiveTemplateIds(ctx.snap, ctx.project)]
+      : human ? ctx.snap.config.templates.map((template) => template.id) : []
+    if (templates.length) {
+      conditions.push("(m.scope_type = 'template' AND m.scope_id IN (SELECT value FROM json_each(?)))")
+      params.push(JSON.stringify(templates))
+    }
+  }
+  if (linkedIds.length && (!scopes || scopes.includes('linked'))) {
+    conditions.push(`(${linkedCore} AND m.scope_id IN (SELECT value FROM json_each(?)))`)
+    params.push(JSON.stringify(linkedIds))
+  }
+  const visible = visibleMemory(machineId())
   return {
-    sql: conditions.length ? `(${conditions.join(' OR ')})` : '0',
-    params,
+    sql: `(${visible.sql}) AND (${conditions.length ? conditions.join(' OR ') : '0'})`,
+    params: [...visible.params, ...params],
   }
 }
 
-function review(db: DB, ctx: Context, args: Args, human: boolean) {
+function review(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   const action = args.action ?? 'list'
-  const group =
-    human &&
-    args.scope_type === 'group' &&
-    ctx.snap.config.groups.find((group) => group.id === args.scope_id)
+  const group = action === 'list' && human && args.scope_type === 'group'
+    ? ctx.snap.config.groups.find((group) => group.id === args.scope_id)
+    : undefined
   if (action === 'list') {
-    const scope = group
-      ? { sql: "m.scope_type = 'group' AND m.scope_id = ?", params: [group.id] }
-      : readScope(ctx)
-    const rows = db
-      .prepare(
-        `SELECT ${qualifiedMemoryColumns} FROM memories m WHERE m.status = 'candidate' AND ${scope.sql}
-      ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
-      )
-      .all(...scope.params, args.limit ?? 10) as MemoryRow[]
-    return rows.map((row) => memoryResult(row))
+    const visible = visibleMemory(machineId())
+    const scope = group ? { sql: `m.scope_type='group' AND m.scope_id=? AND ${visible.sql}`, params: [group.id, ...visible.params] } : readScope(ctx, undefined, human)
+    const rows = db.prepare(`SELECT ${qualifiedMemoryColumns} FROM memories m WHERE m.status='candidate' AND ${scope.sql} ORDER BY m.created_at DESC,m.id DESC LIMIT ?`).all(...scope.params, args.limit ?? 10) as MemoryRow[]
+    return rows.map((row) => memoryResult(db, ctx, row))
   }
   if (!human || (action !== 'approve' && action !== 'reject')) denied()
   return writeWithConfig(db, ctx, () => {
-    const row = getMemory(db, args.id)
-    if (
-      !row ||
-      (group
-        ? row.scope_type !== 'group' || row.scope_id !== group.id
-        : !scopeWritable(ctx, row.scope_type, row.scope_id))
-    )
-      denied()
-    if (row.status !== 'candidate' || row.tier !== 'core')
-      throw new Error('Only core candidates can be reviewed')
+    const row = visibleGet(db, args.id)
+    if (!row || !humanScopeWritable(ctx, row.scope_type, row.scope_id)) denied()
+    if (row.status !== 'candidate' || row.tier !== 'core') throw Object.assign(Error('Only pending core candidates can be reviewed'), { code: 'CONFLICT' })
+    if (args.expectedVersion !== undefined && row.version !== args.expectedVersion) throw Object.assign(Error('candidate conflict: version changed'), { code: 'CONFLICT' })
     const ts = now()
     if (action === 'reject') {
-      db.prepare(
-        `INSERT INTO rejected_fingerprints (scope_type, scope_id, fingerprint, rejected_at)
-        VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-      ).run(row.scope_type, row.scope_id, row.fingerprint, ts)
-      db.prepare(
-        "UPDATE memories SET status = 'rejected', updated_at = ? WHERE id = ?",
-      ).run(ts, row.id)
+      if ((args.scope_type !== undefined || args.scope_id !== undefined) &&
+          (args.scope_type !== row.scope_type || args.scope_id !== row.scope_id)) denied()
+      const locality = row.locality
+      const machineKey = locality === 'machine' ? row.machine_id ?? '' : ''
+      db.prepare(`INSERT INTO rejected_fingerprints (scope_type,scope_id,locality,machine_key,fingerprint,rejected_at) VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(row.scope_type,row.scope_id,locality,machineKey,row.fingerprint,ts)
+      db.prepare("UPDATE memories SET status='rejected',updated_at=?,version=version+1 WHERE id=?").run(ts,row.id)
     } else {
-      if (row.supersedes_id) {
-        const old = getMemory(db, row.supersedes_id)
-        if (
-          !old ||
-          old.status !== 'active' ||
-          old.scope_type !== row.scope_type ||
-          old.scope_id !== row.scope_id ||
-          old.tier !== 'core'
-        )
-          throw new Error('The core memory has already changed')
-        replaceCore(db, old, row.id, ts)
+      const isNew = !row.supersedes_id
+      let targetType = row.scope_type
+      let targetId = row.scope_id
+      if (args.scope_type !== undefined || args.scope_id !== undefined) {
+        const resolved = resolveTargetScope(ctx, row, args)
+        if (!isNew && (resolved.scopeType !== row.scope_type || resolved.scopeId !== row.scope_id))
+          throw Error('Cannot change scope for a revision proposal')
+        if (isNew) { targetType = resolved.scopeType; targetId = resolved.scopeId }
       }
-      db.prepare(
-        "UPDATE memories SET status = 'active', approved_by = 'human', approved_at = ?, updated_at = ? WHERE id = ?",
-      ).run(ts, ts, row.id)
+      let locality = row.locality
+      if (args.locality !== undefined) {
+        if (row.supersedes_id) throw Error('Cannot override locality for a revision proposal')
+        if (args.locality !== 'portable' && args.locality !== 'machine') throw Error('Invalid memory locality')
+        locality = args.locality
+      }
+      const category = args.category === undefined ? row.category : coreCategory(args.category)
+      const topic = args.topic === undefined ? row.topic : writeTopic(args.topic)
+      const newMachine = locality === 'machine' ? machineId() : null
+      const old = row.supersedes_id ? visibleGet(db, row.supersedes_id) : undefined
+      if (!isNew && (!old || old.status !== 'active' || old.scope_type !== targetType || old.scope_id !== targetId || old.tier !== 'core' || old.locality !== locality))
+        throw Object.assign(Error('The core memory has already changed'), { code: 'CONFLICT' })
+      const duplicate = db.prepare(`SELECT id FROM memories WHERE scope_type=? AND scope_id=? AND locality=? AND COALESCE(machine_id,'')=? AND fingerprint=? AND status IN ('active','candidate') AND id<>? AND id IS NOT ?`)
+        .get(targetType,targetId,locality,newMachine ?? '',row.fingerprint,row.id,old?.id ?? null)
+      if (duplicate) throw Object.assign(Error('An active or pending memory already exists for this locality'), { code: 'CONFLICT' })
+      if (old) replaceCore(db,old,row.id,ts)
+      const leavingProject = row.scope_type === 'project' && (targetType !== 'project' || targetId !== row.scope_id)
+      const stripEvidence = locality === 'portable' || leavingProject
+      const nextSession = stripEvidence ? null : row.source_session_id
+      const nextEvidence = stripEvidence ? '[]' : row.evidence_json
+      db.prepare(`UPDATE memories SET status='active',scope_type=?,scope_id=?,locality=?,machine_id=?,category=?,topic=?,search_text=?,source_session_id=?,evidence_json=?,approved_by='human',approved_at=?,updated_at=?,version=version+1 WHERE id=?`)
+        .run(targetType,targetId,locality,newMachine,category,topic,searchText({ ...row, category, topic }, 'core'),nextSession,nextEvidence,ts,ts,row.id)
       changedCore(db)
     }
-    return memoryResult(getMemory(db, row.id)!)
+    return writeResult(db, ctx, getMemory(db,row.id)!)
   })
 }
 
-function search(db: DB, ctx: Context, args: Args) {
+function search(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  const category = args.category === undefined ? undefined : coreCategory(args.category)
+  const topic = args.topic === undefined ? undefined : normalizeTopic(args.topic)
+  const hasTaxonomyFilter = category !== undefined || topic !== undefined
   const query = (args.query ?? '').trim()
   const match = buildFtsQuery(query)
   if (query && !match) return []
   const layers = args.layers ?? ['core', 'episodic']
   const limit = args.limit ?? 10
   const compact = args.compact ?? true
-  const scopes: Scope[] | undefined = args.scopes
-  const scope = readScope(ctx, scopes)
+  const scopes: SearchScope[] | undefined = args.scopes
+  const linked = new Map((ctx.project ? directLinkedProjects(ctx.snap, ctx.project) : [])
+    .filter(({ id }) => !args.linked_from_project_id || id === args.linked_from_project_id)
+    .map((project) => [project.id, project]))
+  const scope = readScope(ctx, scopes, human, [...linked.keys()])
   const tiers = layers.filter(
     (layer: string) => layer === 'core' || layer === 'episodic',
   )
   const matches = []
   if (tiers.length) {
-    const params = [...scope.params, JSON.stringify(tiers)]
+    const params: (string | null)[] = [...scope.params, JSON.stringify(tiers)]
+    if (category) params.push(category)
+    if (topic !== undefined) params.push(topic)
     if (match) params.push(match)
     const rows = db
       .prepare(
         `SELECT ${qualifiedMemoryColumns}, ${match ? 'bm25(memories_fts)' : '0'} AS rank FROM memories m
       ${match ? 'JOIN memories_fts ON memories_fts.rowid = m.rowid_id' : ''}
       WHERE m.status = 'active' AND ${scope.sql} AND m.tier IN (SELECT value FROM json_each(?))
+      ${hasTaxonomyFilter ? "AND m.tier='core'" : ''}
+      ${category ? `AND m.category = ?` : ''}
+      ${topic !== undefined ? 'AND m.topic IS ?' : ''}
       ${match ? 'AND memories_fts MATCH ?' : ''} ORDER BY rank, m.updated_at DESC, m.id DESC LIMIT ?`,
       )
       .all(...params, limit) as (MemoryRow & { rank: number })[]
     matches.push(
-      ...rows.map(({ rank, ...row }) => ({
-        rank,
-        time: row.updated_at,
-        result: memoryResult(row, compact),
-      })),
+      ...rows.map(({ rank, ...row }) => {
+        const source = row.scope_type === 'project' ? linked.get(row.scope_id) : undefined
+        return { rank, time: row.updated_at,
+          result: source ? linkedMemoryResult(row, source, compact) : memoryResult(db, ctx, row, compact) }
+      }),
     )
   }
   if (
-    layers.includes('transcript') &&
+    !hasTaxonomyFilter && layers.includes('transcript') &&
+    ctx.project &&
     (!scopes || scopes.includes('project'))
   ) {
-    const params = [ctx.project.id]
+    const params = [ctx.project.id, machineId()]
     if (match) params.push(match)
     const rows = db
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.role, t.provenance, t.content, t.tool_summary, t.ts,
       ${match ? 'bm25(session_turns_fts)' : '0'} AS rank, s.title FROM session_turns t
       JOIN sessions s ON s.id = t.session_id ${match ? 'JOIN session_turns_fts ON session_turns_fts.rowid = t.rowid_id' : ''}
-      WHERE s.project_id = ? ${match ? 'AND session_turns_fts MATCH ?' : ''} ORDER BY rank, t.ts DESC, t.id DESC LIMIT ?`,
+      WHERE s.project_id = ? AND s.machine_id = ? ${match ? 'AND session_turns_fts MATCH ?' : ''} ORDER BY rank, t.ts DESC, t.id DESC LIMIT ?`,
       )
       .all(...params, limit) as (Record<string, string | number> & {
       rank: number
@@ -535,21 +743,37 @@ function search(db: DB, ctx: Context, args: Args) {
       })),
     )
   }
-  return matches
+  const results = matches
     .sort((a, b) => a.rank - b.rank || b.time.localeCompare(a.time))
     .slice(0, limit)
     .map((match) => match.result)
+  const coreResults = results.filter((row): row is ReturnType<typeof memoryResult> | ReturnType<typeof linkedMemoryResult> => 'tier' in row && row.tier === 'core')
+  const machine = machineId()
+  const paths = ctx.project && coreResults.length
+    ? projectedMemoryPaths(db, { snap: ctx.snap, project: ctx.project, mcpOnly: ctx.mcpOnly }, machine)
+    : new Map<string, string>()
+  if (!ctx.project && human && coreResults.length) {
+    const wanted = new Set(coreResults.map((row) => `${row.scope_type}/${row.scope_id}`))
+    for (const type of ['project', 'group'] as const) {
+      const owners = type === 'project' ? ctx.snap.config.projects : ctx.snap.config.groups
+      for (const owner of owners) {
+        if (!wanted.has(`${type}/${owner.id}`)) continue
+        const context = 'bindings' in owner ? { snap: ctx.snap, project: owner } : { snap: ctx.snap, group: owner }
+        for (const [id, path] of projectedMemoryPaths(db, context, machine)) paths.set(id, path)
+      }
+    }
+  }
+  return results.map((row) => 'tier' in row ? { ...row, document_path: paths.get(row.id) ?? null } : row)
 }
 
-function read(db: DB, ctx: Context, args: Args) {
+function read(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   if (args.session_id !== undefined) {
     if (args.ids !== undefined)
       throw new Error('Specify memory IDs or a session ID')
     const session = db
       .prepare('SELECT * FROM sessions WHERE id = ?')
       .get(args.session_id)
-    if (!session || !allowed(ctx, 'project', String(session.project_id)))
-      denied()
+    if (!session || !ctx.project || !allowed(ctx, 'project', String(session.project_id)) || !visibleSessionRow(session as {machine_id:string}, machineId())) denied()
     const start = args.turn_start ?? 0
     const end = args.turn_end ?? Number.MAX_SAFE_INTEGER
     if (start > end) throw new Error('turn_start must be at or before turn_end')
@@ -562,20 +786,34 @@ function read(db: DB, ctx: Context, args: Args) {
     return { session, turns }
   }
   if (!args.ids?.length) throw new Error('Provide memory IDs or a session ID')
+  const machine = machineId()
+  const project = ctx.project
+  const linked = new Map((project ? directLinkedProjects(ctx.snap, project) : []).map((source) => [source.id, source]))
+  let paths: Map<string, string> | undefined
   return args.ids.map((id: string) => {
-    const row = getMemory(db, id)
-    if (!row || !allowed(ctx, row.scope_type, row.scope_id)) denied()
-    return memoryResult(row)
+    const row = visibleGet(db, id, machine)
+    if (!row) denied()
+    if (scopeAccessible(ctx, row.scope_type, row.scope_id, human)) return memoryResult(db, ctx, row, args.compact ?? false)
+    const source = linked.get(row.scope_id)
+    if (!project || !source || !linkedCoreRow(row)) denied()
+    paths ??= projectedMemoryPaths(db, { ...ctx, project }, machine)
+    return { ...linkedMemoryResult(row, source, args.compact ?? false), document_path: paths.get(row.id) ?? null }
   })
+}
+
+export function memoryPolicies(snap: ScopeContext['snap']) {
+  const { allow_global_read, core_approval } = snap.config.scopes
+  return { allow_global_read, core_approval }
 }
 
 export function call(
   db: DB,
-  ctx: Context,
+  ctx: ScopeContext,
   name: string,
   args: Args,
   human = false,
 ): any {
+  assertImportReady(db)
   const result = dispatch(db, ctx, name, args, human)
   if (
     name !== 'memory_update' &&
@@ -583,35 +821,98 @@ export function call(
     (name !== 'memory_review' || (args.action ?? 'list') === 'list')
   ) {
     fault('memory-before-return')
+    assertImportReady(db)
     if (snapshot().hash !== ctx.snap.hash)
       throw new Error('config conflict during read')
   }
   return result
 }
 
+function contextTaxonomy(db: DB, ctx: ScopeContext, human: boolean, linked: Project[]) {
+  const sources = new Map(linked.map((project) => [project.id, project]))
+  const scope = readScope(ctx, undefined, human, [...sources.keys()])
+  const rows = db.prepare(`SELECT scope_type,scope_id,category,topic,count(*) AS count FROM memories m
+    WHERE m.status='active' AND m.tier='core' AND ${scope.sql}
+    GROUP BY scope_type,scope_id,category,topic ORDER BY scope_type,scope_id`).all(...scope.params) as {
+      scope_type: Scope; scope_id: string; category: string; topic: string | null; count: number
+    }[]
+  const empty = () => ({ categories: Object.fromEntries(categoryIds.map((id) => [id, 0])) as Record<Category, number>, topics: new Set<string>() })
+  const totals = empty()
+  const scopes = new Map<string, ReturnType<typeof empty> & { scope_type: Scope; scope_id: string }>()
+  for (const row of rows) {
+    const key = `${row.scope_type}/${row.scope_id}`
+    let stats = scopes.get(key)
+    if (!stats) {
+      stats = { ...empty(), scope_type: row.scope_type, scope_id: row.scope_id }
+      scopes.set(key, stats)
+    }
+    const category = coreCategory(row.category)
+    for (const item of row.scope_type === 'project' && sources.has(row.scope_id) ? [stats] : [totals, stats]) {
+      item.categories[category] += row.count
+      if (row.topic) item.topics.add(row.topic)
+    }
+  }
+  const format = <T extends ReturnType<typeof empty>>(stats: T) => ({ ...stats, topics: [...stats.topics].sort() })
+  const counts = projectCoreStats(db, [...sources.keys()], machineId())
+  return {
+    ...format(totals),
+    scope_taxonomy: [...scopes.values()].map((stats) => {
+      const source = stats.scope_type === 'project' ? sources.get(stats.scope_id) : undefined
+      return { ...format(stats), ...(source ? { access_via: 'linked', linked_from_project_id: source.id, linked_from_project_name: source.name, read_only: true } : {}) }
+    }),
+    linked_projects: linked.map(({ id, name, description }) => {
+      const { core_count, portable_count, machine_count } = counts.get(id)!
+      return { id, name, description, core_count, portable_count, machine_count, read_only: true }
+    }),
+  }
+}
+
 function dispatch(
   db: DB,
-  ctx: Context,
+  ctx: ScopeContext,
   name: string,
   args: Args,
   human: boolean,
 ) {
   switch (name) {
-    case 'memory_context':
+    case 'memory_context': {
+      const { project, snap } = ctx
+      const policies = memoryPolicies(snap)
+      if (!project)
+        return {
+          status: 'unlinked',
+          workspace: snap.config.workspace,
+          project: null,
+          ...contextTaxonomy(db, ctx, human, []),
+          groups: [],
+          policies,
+        }
       return {
         status: 'linked',
-        project: { id: ctx.project.id, name: ctx.project.name },
-        groups: ctx.snap.config.groups.filter((group) =>
-          allowed(ctx, 'group', group.id),
-        ),
-        allow_global_read: ctx.snap.config.scopes.allow_global_read,
-        allow_mcp_direct_project_core:
-          ctx.snap.config.scopes.allow_mcp_direct_project_core,
+        workspace: snap.config.workspace,
+        project: {
+          id: project.id, name: project.name, description: project.description,
+          repo_identity: project.repo_identity, auto_registered: project.auto_registered,
+        },
+        ...contextTaxonomy(db, ctx, human, directLinkedProjects(snap, project)),
+        groups: snap.config.groups.filter(({ id }) => allowed(ctx, 'group', id))
+          .map(({ id, name, slug, description }) => ({
+            id, name, slug, description,
+            members: groupMembers(snap.config, id, project.id).map((member) => ({
+              id: member.id, name: member.name, current: member.id === project.id,
+              description: member.description,
+              ...(member.repo_identity ? { repo_identity: member.repo_identity } : {}),
+              paths: member.bindings.map(({ path }) => path),
+            })),
+          })),
+        templates: ctx.snap.config.templates.filter((template) => allowed(ctx, 'template', template.id)),
+        policies,
       }
+    }
     case 'memory_search':
-      return search(db, ctx, args)
+      return search(db, ctx, args, human)
     case 'memory_read':
-      return read(db, ctx, args)
+      return read(db, ctx, args, human)
     case 'memory_save':
       return save(db, ctx, args, human)
     case 'memory_update':
@@ -624,81 +925,28 @@ function dispatch(
 }
 
 export function propose(
-  db: DB,
-  projectId: string,
-  sessionId: string,
-  content: string,
-  evidence: unknown,
+  db: DB, projectId: string, sessionId: string, content: string, evidence: unknown,
 ): void {
+  assertImportReady(db)
   const clean = redact(content).trim()
   if (!clean) return
+  const session = db.prepare('SELECT machine_id FROM sessions WHERE id=?').get(sessionId) as { machine_id: string } | undefined
+  if (session && session.machine_id !== machineId()) return
+  const locality = detectMachineLocal(clean) ? 'machine' : 'portable'
   const print = fingerprint(clean)
-  if (
-    rejected(db, 'project', projectId, print) ||
-    db
-      .prepare(
-        `SELECT 1 FROM memories
-    WHERE scope_type = 'project' AND scope_id = ? AND fingerprint = ? AND status IN ('active', 'candidate')`,
-      )
-      .get(projectId, print)
-  )
-    return
-  const evidenceJson =
-    JSON.stringify(evidence, (_key, value: unknown) =>
-      typeof value === 'string' ? redact(value) : value,
-    ) ?? '[]'
-  insertMemory(db, {
-    scope_type: 'project',
-    scope_id: projectId,
-    tier: 'core',
-    status: 'candidate',
-    source: 'heuristic',
-    memory_kind: 'rule',
-    category: 'rule',
-    title: clean.split('\n', 1)[0].slice(0, 120),
-    content: clean,
-    summary: '',
-    tags: '[]',
-    source_session_id: sessionId,
-    extractor_version: 'heuristic-v1',
-    evidence_json: evidenceJson,
-  })
+  if (rejected(db,'project',projectId,print,locality) || db.prepare(`SELECT 1 FROM memories WHERE scope_type='project' AND scope_id=? AND locality=? AND COALESCE(machine_id,'')=? AND fingerprint=? AND status IN ('active','candidate')`).get(projectId,locality,locality==='machine'?machineId():'',print)) return
+  const evidenceJson = JSON.stringify(evidence, (_key,value: unknown) => typeof value === 'string' ? redact(value) : value) ?? '[]'
+  insertMemory(db, { scope_type:'project',scope_id:projectId,tier:'core',status:'candidate',source:'heuristic',memory_kind:'rule',category:'conventions',topic:null,title:clean.split('\n',1)[0].slice(0,120),content:clean,summary:'',tags:'[]',source_session_id:sessionId,extractor_version:'heuristic-v1',evidence_json:evidenceJson,locality })
 }
-
 export function summary(
-  db: DB,
-  projectId: string,
-  sessionId: string,
-  title: string,
-  content: string,
+  db: DB, projectId: string, sessionId: string, title: string, content: string,
 ): void {
+  assertImportReady(db)
+  const session = db.prepare('SELECT machine_id FROM sessions WHERE id=?').get(sessionId) as { machine_id: string } | undefined
+  if (!session || session.machine_id !== machineId()) return
   const clean = redact(content)
-  const fields = {
-    title: redact(title),
-    content: clean,
-    summary: clean.slice(0, 240),
-    category: 'session_summary',
-    tags: '[]',
-  }
-  const existing = db
-    .prepare(
-      `SELECT id FROM memories WHERE scope_type = 'project' AND scope_id = ?
-    AND source_session_id = ? AND memory_kind = 'session_summary' AND status = 'active'`,
-    )
-    .get(projectId, sessionId)
-  if (existing) {
-    overwriteFields(db, String(existing.id), fields)
-  } else {
-    insertMemory(db, {
-      ...fields,
-      scope_type: 'project',
-      scope_id: projectId,
-      tier: 'episodic',
-      status: 'active',
-      source: 'heuristic',
-      memory_kind: 'session_summary',
-      source_session_id: sessionId,
-      extractor_version: 'heuristic-v1',
-    })
-  }
+  const fields = { title:redact(title),content:clean,summary:clean.slice(0,240),category:'session_summary',topic:null,tags:'[]' }
+  const existing = db.prepare(`SELECT id FROM memories WHERE scope_type='project' AND scope_id=? AND source_session_id=? AND memory_kind='session_summary' AND locality='machine' AND machine_id=? AND status='active'`).get(projectId,sessionId,machineId())
+  if (existing) overwriteFields(db,String(existing.id),fields)
+  else insertMemory(db,{...fields,scope_type:'project',scope_id:projectId,tier:'episodic',status:'active',source:'heuristic',memory_kind:'session_summary',source_session_id:sessionId,extractor_version:'heuristic-v1',locality:'machine',machine_id:machineId()})
 }

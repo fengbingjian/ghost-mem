@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { resolveContext, snapshot } from './config.js'
+import { loadMachine } from './machine-file.js'
 import { redact } from './security/redact.js'
 import { atomic, home, now, uuid } from './util.js'
 
@@ -60,8 +61,14 @@ async function capture() {
       }
       return
     }
+    let capturedMachineId: string | undefined
+    try { capturedMachineId = loadMachine().machine_id } catch { /* machine.json is created lazily by the first SQLite opener */ }
     const config = snapshot()
-    if (!config.config.hooks.enabled) return
+    if (
+      !config.config.hooks.enabled ||
+      config.config.hooks.agents[source] === false
+    )
+      return
     const context = resolveContext(cwd, config)
     if (context.status !== 'linked') return
 
@@ -74,6 +81,7 @@ async function capture() {
       external_session_id: session_id,
       cwd,
       captured_project_id: context.project.id,
+      ...(capturedMachineId ? { captured_machine_id: capturedMachineId } : {}),
       transcript_path,
       ts: now(),
     }

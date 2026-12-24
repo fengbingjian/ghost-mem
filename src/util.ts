@@ -25,12 +25,13 @@ export function uuid() {
 }
 export function atomic(
   path: string,
-  data: string,
+  data: string | Buffer,
   mode = 0o600,
   beforeRename?: () => void,
+  flush = false,
 ) {
   const tmp = `${path}.tmp.${uuid()}`
-  writeFileSync(tmp, data, { mode, flag: 'wx' })
+  writeFileSync(tmp, data, { mode, flag: 'wx', flush })
   try {
     chmodSync(tmp, mode)
     beforeRename?.()

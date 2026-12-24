@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GhostMem</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" aria-label="侧边栏">
+      <div class="brand">
+        <span id="brand-mark" class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">GhostMem</span>
+        <span class="brand-version"></span>
+      </div>
+      <nav id="nav" class="nav" aria-label="主导航"></nav>
+      <div id="sidebar-foot" class="sidebar-foot" hidden>
+        <div id="machine-badge" class="machine-badge"></div>
+        <div class="foot-actions">
+          <button id="theme-toggle" class="ghost icon-button" type="button" aria-label="切换至深色主题" title="切换至深色主题"></button>
+          <button id="logout" class="ghost icon-button" type="button" aria-label="退出登录" title="退出登录"></button>
+        </div>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <button id="menu-toggle" class="ghost icon-button" type="button" aria-label="切换导航" aria-controls="nav" aria-expanded="false"></button>
+        <nav id="breadcrumbs" class="breadcrumbs" aria-label="面包屑导航"></nav>
+        <span id="connection" class="connection" hidden><span class="status-dot live"></span>本机连接</span>
+      </header>
+      <main id="main" class="main" tabindex="-1" aria-busy="true"><p class="page-loading">正在认证…</p></main>
+    </div>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

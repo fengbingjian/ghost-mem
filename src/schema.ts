@@ -1,26 +1,37 @@
-export const migration = `
+import { categoryIds } from './taxonomy.js'
 
-CREATE TABLE schema_migrations (
-  version INTEGER PRIMARY KEY,
-  applied_at TEXT NOT NULL
+export const schemaVersion = 1
+export const rendererVersion = 1
+
+export const schema = `
+
+CREATE TABLE machine_identities (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL
 );
 
 CREATE TABLE meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
--- ('memory_revision', '0'), ('tokenizer_version', '1'), ('renderer_version', '1')
-
 -- History-preserving persistent identities (never deleted on unlink)
 CREATE TABLE project_identities (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  git_common_dir TEXT,
   created_at TEXT NOT NULL,
   archived_at TEXT
 );
 
 CREATE TABLE group_identities (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  archived_at TEXT
+);
+
+CREATE TABLE template_identities (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -43,17 +54,17 @@ CREATE TABLE binding_history (
 -- L1 (core) & L2 (episodic) memories
 CREATE TABLE memories (
   rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  id TEXT NOT NULL UNIQUE,                  -- UUIDv7
-  scope_type TEXT NOT NULL CHECK(scope_type IN ('global', 'group', 'project')),
-  scope_id TEXT NOT NULL,                   -- 'global' | group_id | project_id
-  tier TEXT NOT NULL CHECK(tier IN ('core', 'episodic')),
-  category TEXT NOT NULL,
-  memory_kind TEXT NOT NULL DEFAULT 'note', -- 'note' | 'session_summary' | 'rule' | 'decision'
+  id TEXT NOT NULL UNIQUE,
+  scope_type TEXT NOT NULL CHECK(scope_type IN ('global', 'group', 'project', 'template')),
+  scope_id TEXT NOT NULL,
+  tier TEXT NOT NULL CHECK(tier IN ('core', 'episodic') AND (scope_type <> 'template' OR tier = 'core')),
+  category TEXT NOT NULL CHECK(tier <> 'core' OR category IN (${categoryIds.map((id) => `'${id}'`).join(',')})),
+  memory_kind TEXT NOT NULL DEFAULT 'note',
   title TEXT NOT NULL,
   summary TEXT NOT NULL DEFAULT '',
   content TEXT NOT NULL,
   tags TEXT NOT NULL DEFAULT '[]',
-  source TEXT NOT NULL DEFAULT 'manual',    -- manual | mcp | heuristic | import
+  source TEXT NOT NULL DEFAULT 'manual',
   source_session_id TEXT,
   extractor_version TEXT,
   evidence_json TEXT NOT NULL DEFAULT '[]',
@@ -67,21 +78,29 @@ CREATE TABLE memories (
   fingerprint TEXT NOT NULL,
   search_text TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  locality TEXT NOT NULL DEFAULT 'portable' CHECK(locality IN ('portable','machine')),
+  machine_id TEXT CHECK((locality='portable' AND machine_id IS NULL) OR (locality='machine' AND machine_id IS NOT NULL AND length(machine_id)>0)),
+  version INTEGER NOT NULL DEFAULT 1,
+  topic TEXT CHECK(topic IS NULL OR (length(trim(topic)) > 0 AND length(topic) <= 64)),
+  CHECK(memory_kind <> 'session_summary' OR (scope_type = 'project' AND tier = 'episodic' AND locality = 'machine'))
 );
-
 CREATE UNIQUE INDEX idx_memories_session_summary
   ON memories(scope_id, source_session_id, memory_kind)
   WHERE memory_kind = 'session_summary' AND source_session_id IS NOT NULL AND status = 'active';
 CREATE INDEX idx_memories_scope_tier_status ON memories(scope_type, scope_id, tier, status);
 CREATE INDEX idx_memories_fingerprint ON memories(scope_type, scope_id, fingerprint);
+CREATE UNIQUE INDEX pending_candidate ON memories(scope_type,scope_id,locality,COALESCE(machine_id,''),fingerprint) WHERE status='candidate';
+CREATE INDEX idx_memories_locality ON memories(locality,machine_id);
 
 CREATE TABLE rejected_fingerprints (
   scope_type TEXT NOT NULL,
   scope_id TEXT NOT NULL,
+  locality TEXT NOT NULL DEFAULT 'portable' CHECK(locality IN ('portable','machine')),
+  machine_key TEXT NOT NULL DEFAULT '' CHECK((locality='portable' AND machine_key='') OR (locality='machine' AND length(machine_key)>0)),
   fingerprint TEXT NOT NULL,
   rejected_at TEXT NOT NULL,
-  PRIMARY KEY (scope_type, scope_id, fingerprint)
+  PRIMARY KEY (scope_type, scope_id, locality, machine_key, fingerprint)
 );
 
 CREATE VIRTUAL TABLE memories_fts USING fts5(
@@ -100,6 +119,7 @@ CREATE TABLE sessions (
   source_agent TEXT NOT NULL,
   external_session_id TEXT NOT NULL,
   project_id TEXT NOT NULL REFERENCES project_identities(id),
+  machine_id TEXT NOT NULL CHECK(length(machine_id)>0),
   cwd TEXT NOT NULL,
   title TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
@@ -108,12 +128,13 @@ CREATE TABLE sessions (
   session_revision INTEGER NOT NULL DEFAULT 0,
   started_at TEXT NOT NULL,
   last_event_at TEXT NOT NULL,
-  UNIQUE(source_agent, external_session_id, project_id)
+  UNIQUE(source_agent, external_session_id, project_id, machine_id)
 );
 
 CREATE TABLE transcript_sources (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  machine_id TEXT NOT NULL CHECK(length(machine_id)>0),
   source_agent TEXT NOT NULL,
   external_session_id TEXT NOT NULL,
   project_id TEXT NOT NULL,
@@ -125,19 +146,18 @@ CREATE TABLE transcript_sources (
   anchor_hash TEXT NOT NULL DEFAULT '',     -- sha256 of trailing 256B before byte_offset
   chunk_hashes_json TEXT NOT NULL DEFAULT '[]', -- optional periodic block hashes for mid-file rewrite check
   last_size INTEGER NOT NULL DEFAULT 0,
-  last_event_id TEXT,
   cursor_version INTEGER NOT NULL DEFAULT 0, -- monotonic CAS version for concurrent workers
   sequence_json TEXT NOT NULL DEFAULT '[]', -- ordered turn IDs in last observed source
-  parser_version TEXT NOT NULL DEFAULT '1',
   last_observed_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  UNIQUE(source_agent, external_session_id, source_path)
+  UNIQUE(source_agent, external_session_id, source_path, session_id, machine_id)
 );
 
 CREATE TABLE session_turns (
   rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  machine_id TEXT NOT NULL CHECK(length(machine_id)>0),
   generation INTEGER NOT NULL DEFAULT 1,
   turn_index INTEGER NOT NULL,
   external_event_id TEXT,
@@ -170,10 +190,11 @@ CREATE TABLE processed_envelopes (
 -- Monotonic target-revision async job queue
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY,
-  type TEXT NOT NULL CHECK(type IN ('ingest_transcript', 'extract_session', 'sync_projection')),
+  type TEXT NOT NULL CHECK(type IN ('ingest_transcript', 'extract_session')),
+  machine_id TEXT NOT NULL CHECK(length(machine_id)>0),
   dedupe_key TEXT NOT NULL,
   payload TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'done', 'failed', 'dead')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'done', 'dead')),
   lease_owner TEXT,
   lease_until TEXT,
   generation INTEGER NOT NULL DEFAULT 0,
@@ -190,7 +211,6 @@ CREATE TABLE jobs (
 );
 
 CREATE UNIQUE INDEX idx_jobs_active_dedupe ON jobs(dedupe_key) WHERE status IN ('pending', 'running');
-CREATE INDEX idx_jobs_poll ON jobs(status, run_after, lease_until);
 
 -- Trusted projection state, publish intent log, managed files & git excludes
 CREATE TABLE projection_state (
@@ -237,8 +257,8 @@ CREATE TABLE managed_git_excludes (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (common_git_dir, binding_id)
 );
-CREATE UNIQUE INDEX pending_candidate ON memories(scope_type,scope_id,fingerprint) WHERE status='candidate';
-INSERT INTO meta VALUES ('memory_revision','0'),('tokenizer_version','1'),('renderer_version','1');
-INSERT INTO schema_migrations VALUES (1,datetime('now'));
-PRAGMA user_version=1;
+CREATE INDEX idx_sessions_machine ON sessions(machine_id,project_id);
+CREATE INDEX idx_jobs_machine_poll ON jobs(machine_id,status,run_after,lease_until);
+INSERT INTO meta VALUES ('memory_revision','0'),('renderer_version','${rendererVersion}');
+PRAGMA user_version=${schemaVersion};
 `

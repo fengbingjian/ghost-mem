@@ -103,7 +103,7 @@ function argumentsByTool(
       cwd,
       scope_type: 'project',
       tier: 'episodic',
-      category: 'note',
+      category: 'conventions',
       title: 'Unauthorized',
       content: 'content',
     },
@@ -264,11 +264,14 @@ describe('GhostMem MCP memory boundary', () => {
       '--group',
       group.id,
     )
+    const initialCfg = parse(readFileSync(setup.configPath, 'utf8'))
+    initialCfg.scopes = { ...initialCfg.scopes, core_approval: 'none' }
+    writeFileSync(setup.configPath, stringify(initialCfg))
     const { client } = await connect(setup.home, setup.a)
     const save = {
       scope_type: 'project',
       tier: 'core',
-      category: 'rule',
+      category: 'conventions',
       title: 'Proposed',
       content: 'Proposed core rule',
     }
@@ -284,9 +287,9 @@ describe('GhostMem MCP memory boundary', () => {
       'rejected',
       'superseded',
     ]) {
-      expectDenied(
-        await invoke(client, 'memory_update', { id: core.id, status }),
-      )
+      expect(await invoke(client, 'memory_update', { id: core.id, status })).toMatchObject({
+        isError: true, text: expect.stringMatching(/Invalid arguments/),
+      })
     }
     const candidate = await value(client, 'memory_update', {
       id: core.id,
@@ -312,7 +315,7 @@ describe('GhostMem MCP memory boundary', () => {
     ).toBe(grouped.id)
 
     const config = parse(readFileSync(setup.configPath, 'utf8'))
-    config.scopes = { ...config.scopes, allow_mcp_direct_project_core: true }
+    config.scopes = { ...config.scopes, core_approval: 'none' }
     config.projects.find(
       (p: { id: string }) => p.id === setup.alpha.id,
     ).groups = []
@@ -322,10 +325,10 @@ describe('GhostMem MCP memory boundary', () => {
       (
         await value(client, 'memory_save', {
           ...save,
-          content: 'Direct project rule',
+          content: 'Direct project rule', user_confirmed: true,
         })
       ).status,
-    ).toBe('active')
+    ).toBe('candidate')
     expect(
       (await value(client, 'memory_save', { ...save, scope_type: 'global' }))
         .status,
@@ -368,13 +371,14 @@ describe('GhostMem MCP memory boundary', () => {
     const candidate = await value(client, 'memory_save', {
       scope_type: 'project',
       tier: 'core',
-      category: 'rule',
+      category: 'conventions',
       title: 'Pending',
       content: 'Original rule',
+      needs_review: true,
     })
     const raw = readFileSync(setup.configPath, 'utf8')
     const oldConfig: config.Config = parse(raw)
-    const stale = { hash: hash(raw), mtimeMs: 0, config: oldConfig }
+    const stale = { hash: hash(raw), config: oldConfig }
     const current: config.ConfigSnapshot = {
       ...stale,
       hash: hash(`${raw}\n# manual edit\n`),
@@ -390,7 +394,7 @@ describe('GhostMem MCP memory boundary', () => {
         call(db, ctx, 'memory_save', {
           scope_type: 'project',
           tier: 'episodic',
-          category: 'note',
+          category: 'conventions',
           title: 'Stale',
           content: 'Forbidden save',
         }),

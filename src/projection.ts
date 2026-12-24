@@ -1,9 +1,10 @@
 import { accessSync, constants, realpathSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import type { Context } from './access.js'
-import { snapshot, type Binding, type ConfigSnapshot } from './config.js'
+import { groupMembers, snapshot, type Binding, type ConfigSnapshot } from './config.js'
 import { coordinated, identities, transaction, type DB } from './db.js'
 import { hash, now, fault } from './util.js'
+import { loadMachine, machineSnapshot } from './machine.js'
 import {
   checkRoot,
   containsOnly,
@@ -33,8 +34,10 @@ import {
   managedFiles,
   type Location,
 } from './projection/journal.js'
-import { attachedGroups, renderFiles } from './projection/render.js'
+import { attachedGroups, linkedSources, referencedTemplates, renderFiles } from './projection/render.js'
+import { cleanupProjectAgentsMd, reconcileProjectAgentsMd } from './client-instructions.js'
 
+import { recoverPendingImport } from './bundle/recovery.js'
 export { renderIndex } from './projection/render.js'
 
 interface Active {
@@ -44,10 +47,12 @@ interface Active {
   repo?: Repo
   fingerprint: string
   scopeDigest: string
+  machine: ReturnType<typeof machineSnapshot>
 }
 
 interface History extends Location {
   cleanup_status: 'active' | 'pending_cleanup' | 'cleaned' | 'conflict'
+  last_scope_digest: string
 }
 
 class TargetChanged extends Error {}
@@ -242,6 +247,7 @@ function cleanup(
   loc: Location,
   journal: Journal,
   latest: () => void,
+  cleanupInstructions: () => void,
 ): boolean {
   latest()
   let repo: Repo | undefined
@@ -252,6 +258,7 @@ function cleanup(
   )
     deleteOld(db, loc, journal, new Set(), repo)
   syncExcludes(db, loc, journal, [])
+  cleanupInstructions()
   journal.discardRemaining()
   transaction(db, () => {
     latest()
@@ -339,7 +346,20 @@ function publish(
       )
     }
   }
+  const previous = db.prepare('SELECT last_scope_digest FROM binding_history WHERE binding_id=?')
+    .get(binding.id)?.last_scope_digest
+  const scopeChanged = !!previous && previous !== active.scopeDigest
   let enabled = tryFile(journal.problems, verifyRoot)
+  // A foreign destination can block the entire tree. Preserve the last
+  // published layout and its ignore rules until the obstruction is removed.
+  if (!enabled && previous && !scopeChanged) {
+    journal.discardRemaining()
+    transaction(db, () => {
+      latest()
+      complete(db, binding.id, journal.problems, 'degraded')
+    })
+    return
+  }
   let override: (typeof overrideNames)[number] | undefined
   const directory = repo ? repoRelative(repo, root, dir) : dir
   if (enabled && repo && !safe(directory)) {
@@ -395,7 +415,7 @@ function publish(
   }
 
   const files = enabled
-    ? renderFiles(db, ctx, dir, binding.id)
+    ? renderFiles(db, ctx, dir, binding.id, active.machine)
     : new Map<string, Buffer>()
   latest()
   if (
@@ -425,14 +445,33 @@ function publish(
   if (enabled && !tryFile(journal.problems, verifyRoot)) enabled = false
   const keep = new Set(enabled ? files.keys() : [])
   if (enabled && override) keep.add(override)
-  // Revoked files are removed even when an unknown sibling file blocks new writes.
-  deleteOld(db, loc, journal, keep, repo)
+  // Revoke stale access before publishing. Layout changes keep the previous
+  // copies until every replacement, including the index, is safely installed.
+  const revoke = !enabled || scopeChanged
+  if (revoke) deleteOld(db, loc, journal, keep, repo)
   if (enabled) {
-    for (const [path, data] of files)
-      syncFile(loc, journal, known, path, data, repo)
+    const manifest = `${dir}/.manifest.json`
+    const index = `${dir}/index.md`
+    let ready = true
+    for (const [path, data] of files) {
+      if (path !== manifest && path !== index && !syncFile(loc, journal, known, path, data, repo))
+        ready = false
+    }
+    if (ready) ready = syncFile(loc, journal, known, index, files.get(index)!, repo)
+    else if (revoke) {
+      // A blocked replacement must not leave revoked inline bodies readable.
+      keep.delete(index)
+      keep.delete(manifest)
+      deleteOld(db, loc, journal, keep, repo)
+    }
     if (!tryFile(journal.problems, verifyRoot)) {
-      enabled = false
-      deleteOld(db, loc, journal, new Set(), repo)
+      if (scopeChanged) {
+        enabled = false
+        deleteOld(db, loc, journal, new Set(), repo)
+      }
+    } else if (ready) {
+      if (!revoke) deleteOld(db, loc, journal, keep, repo)
+      if (!journal.problems.size) syncFile(loc, journal, known, manifest, files.get(manifest)!, repo)
     }
   }
   syncExcludes(db, loc, journal, rules())
@@ -484,6 +523,7 @@ function publish(
 
 function reconcile(db: DB): void {
   const snap = snapshot()
+  const machine = machineSnapshot(loadMachine())
   const version = revisions(db)
   const latest = () => {
     if (
@@ -504,14 +544,24 @@ function reconcile(db: DB): void {
   const active = new Map<string, Active>()
   const unavailable = new Map<
     string,
-    { binding: Binding; projectId: string; root: string }
+    { binding: Binding; projectId: string; root: string; scopeDigest: string }
   >()
+  const groupDigests = new Map(snap.config.groups.map((group) => {
+    const { id, name, slug, description, templates } = group
+    const members = groupMembers(snap.config, id).map((member) => [
+      member.id, member.name, member.description, member.repo_identity ?? '',
+      member.bindings.map(({ path }) => path).sort(),
+    ])
+    return [id, hash(JSON.stringify([id, name, slug, description, templates, members]))]
+  }))
   for (const project of snap.config.projects) {
     const ctx: Context = { snap, project }
     const groups = attachedGroups(ctx)
-    const scopeDigest = hash(
-      JSON.stringify([project.id, groups.map((group) => group.id)]),
-    )
+    const templates = referencedTemplates(ctx)
+    const scopeDigest = hash(JSON.stringify([
+      project.id, groups.map(({ id }) => groupDigests.get(id)),
+      templates.map(({ id }) => id), snap.config.scopes.allow_global_read, linkedSources(ctx),
+    ]))
     for (const binding of project.bindings) {
       let root = resolve(binding.path)
       try {
@@ -532,7 +582,11 @@ function reconcile(db: DB): void {
             binding.projection_dir,
             binding.git_mode,
             project.name,
-            groups,
+            project.templates,
+            templates,
+            snap.config.scopes.allow_global_read ? snap.config.scopes.templates : [],
+            machine,
+            snap.config.projection,
           ]),
         )
         const fingerprint = hash(
@@ -550,6 +604,7 @@ function reconcile(db: DB): void {
           location,
           repo,
           scopeDigest,
+          machine,
           fingerprint,
         })
       } catch (error) {
@@ -558,7 +613,7 @@ function reconcile(db: DB): void {
           !errno(error, 'ENOENT', 'EACCES', 'ENOTDIR', 'EPERM', 'ESTALE')
         )
           throw error
-        unavailable.set(binding.id, { binding, projectId: project.id, root })
+        unavailable.set(binding.id, { binding, projectId: project.id, root, scopeDigest })
         warn(`Could not verify binding ${binding.path}: ${String(error)}`)
       }
     }
@@ -568,11 +623,15 @@ function reconcile(db: DB): void {
     .all() as unknown as History[]
   const journals = new Map<string, Journal>()
   const cleanups: History[] = []
-  const deferCleanup = (history: History, error: BindingUnavailable) => {
+  const deferPublication = (bindingId: string, message: string) => {
     db.prepare(
       "UPDATE projection_state SET status = 'pending', last_error = ?, updated_at = ? WHERE binding_id = ?",
-    ).run(error.message, now(), history.binding_id)
-    warn(`Cleanup pending for ${history.canonical_root_path}: ${error.message}`)
+    ).run(message, now(), bindingId)
+  }
+  const deferCleanup = (history: History, error: BindingUnavailable) => {
+    const message = `Cleanup pending for ${history.canonical_root_path}: ${error.message}`
+    deferPublication(history.binding_id, message)
+    warn(message)
   }
   for (const history of histories) {
     const current = active.get(history.binding_id)
@@ -593,7 +652,11 @@ function reconcile(db: DB): void {
         history.cleanup_status === 'pending_cleanup' ||
         history.cleanup_status === 'conflict'
     if (clean && history.cleanup_status === 'cleaned') continue
-    if (!clean && !current) continue
+    if (!clean && !current) {
+      if (declared && history.last_scope_digest !== declared.scopeDigest)
+        deferPublication(history.binding_id, `Projection cleanup pending for unavailable directory ${declared.root}`)
+      continue
+    }
     const target = clean
       ? hash(
           JSON.stringify([
@@ -604,6 +667,7 @@ function reconcile(db: DB): void {
             history.git_common_dir,
             snap.hash,
             version,
+            machine.hash,
           ]),
         )
       : current!.fingerprint
@@ -619,13 +683,34 @@ function reconcile(db: DB): void {
       if (!(error instanceof BindingUnavailable)) throw error
       active.delete(history.binding_id)
       if (clean) deferCleanup(history, error)
-      else warn(error.message)
+      else {
+        deferPublication(history.binding_id, error.message)
+        warn(error.message)
+      }
     }
   }
   for (const history of cleanups) {
     const journal = journals.get(history.binding_id)!
     try {
-      if (!cleanup(db, history, journal, ready(history)))
+      const verify = ready(history)
+      const cleanupInstructions = () => {
+        // A replacement at the same root owns the current instruction block.
+        if (snap.config.projects.some(({ bindings }) => bindings.some((binding) =>
+          binding.id === history.binding_id || (binding.path === history.canonical_root_path &&
+            binding.git_mode !== 'mcp-only' && snap.config.integration.instruction_mode === 'project')))) return
+        try {
+          cleanupProjectAgentsMd(snap, {
+            bindingId: history.binding_id, projectId: history.project_id,
+            rootPath: history.canonical_root_path, directory: history.projection_dir,
+          }, history.git_common_dir, verify, warn)
+        } catch (error) {
+          if (error instanceof TargetChanged || error instanceof BindingUnavailable) throw error
+          journal.problems.add(
+            `Could not remove GhostMem instructions at ${history.canonical_root_path}: ${String(error)}`,
+          )
+        }
+      }
+      if (!cleanup(db, history, journal, verify, cleanupInstructions))
         active.delete(history.binding_id)
     } catch (error) {
       if (!(error instanceof BindingUnavailable)) throw error
@@ -659,14 +744,18 @@ function reconcile(db: DB): void {
       publish(db, item, all, journal, verify)
     } catch (error) {
       if (!(error instanceof BindingUnavailable)) throw error
+      deferPublication(binding.id, error.message)
       warn(error.message)
     }
     for (const problem of journal.problems) warn(problem)
   }
+  latest()
+  reconcileProjectAgentsMd(db, snap, machine, warn)
 }
 
 export function sync(db: DB): void {
   coordinated(() => {
+    recoverPendingImport(db)
     for (let attempt = 0; ; attempt++) {
       try {
         reconcile(db)

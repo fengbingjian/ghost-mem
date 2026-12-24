@@ -44,6 +44,8 @@ class Fixture {
 
   constructor(gitRepo = false) {
     mkdirSync(this.home)
+    mkdirSync(this.store)
+    writeFileSync(join(this.store, 'config.yaml'), 'projection:\n  inline_doc_max_entries: 0\n')
     mkdirSync(this.repo)
     if (gitRepo) this.git(this.repo, 'init', '-b', 'main')
     fixtures.push(this)
@@ -59,19 +61,10 @@ class Fixture {
   }
 
   worktree(): string {
-    this.git(
-      this.repo,
-      '-c',
-      'user.name=Projection Test',
-      '-c',
-      'user.email=projection@example.test',
-      '-c',
-      'commit.gpgsign=false',
-      'commit',
-      '--allow-empty',
-      '-m',
-      'Initial commit',
-    )
+    const tree = this.git(this.repo, 'write-tree').trim()
+    const head = this.git(this.repo, '-c', 'user.name=Projection Test', '-c', 'user.email=projection@example.test',
+      'commit-tree', tree, '-m', 'Initial commit').trim()
+    this.git(this.repo, 'update-ref', 'refs/heads/main', head)
     const other = join(this.root, 'other')
     this.git(this.repo, 'worktree', 'add', '-b', 'other', other)
     return other
@@ -144,9 +137,9 @@ class Fixture {
   memoryPath(title: string): string {
     return this.db((db) => {
       const row = db
-        .prepare('SELECT id, scope_type FROM memories WHERE title = ?')
+        .prepare('SELECT scope_type FROM memories WHERE title = ?')
         .get(title)!
-      return `.memory/${row.scope_type === 'group' ? 'groups/shared' : 'project'}/${row.id}.md`
+      return `.memory/${row.scope_type === 'group' ? 'groups/shared' : 'project'}/topics/projection-operations.md`
     })
   }
 
@@ -197,6 +190,8 @@ const add = (title: string, content = title) => [
   title,
   '--content',
   content,
+  '--topic',
+  'Projection Operations',
 ]
 
 function shared(fixture: Fixture) {
@@ -249,9 +244,14 @@ test('A07 concurrent publishers converge from memory revision 10 to revision 11'
   expect(fixture.state().desired_fingerprint).not.toBe(
     stateAtTen.desired_fingerprint,
   )
+  const aggregate = readFileSync(
+    join(fixture.repo, fixture.memoryPath('Revision ten')),
+    'utf8',
+  )
+  expect(aggregate).toContain('Revision ten')
+  expect(aggregate).toContain('Revision eleven')
   const index = readFileSync(join(fixture.repo, '.memory/index.md'), 'utf8')
-  expect(index).toContain('Revision ten')
-  expect(index).toContain('Revision eleven')
+  expect(index).toContain('project/topics/projection-operations.md')
   expect(
     fixture
       .operations()
@@ -286,8 +286,11 @@ test('A08 a killed publisher leaves a durable intent and sync repairs the index 
     'Recovered body',
   )
   expect(
-    readFileSync(join(fixture.repo, '.memory/index.md'), 'utf8'),
+    readFileSync(join(fixture.repo, path), 'utf8'),
   ).toContain('Crash note')
+  expect(
+    readFileSync(join(fixture.repo, '.memory/index.md'), 'utf8'),
+  ).toContain('project/topics/projection-operations.md')
   expect(
     JSON.parse(
       readFileSync(join(fixture.repo, '.memory/.manifest.json'), 'utf8'),
@@ -511,7 +514,7 @@ test('A23 a prepared publication of revoked group memory is never replayed', asy
   )
   const path = fixture.memoryPath('Revoked rule')
   expect(fixture.operations()).toContainEqual(
-    expect.objectContaining({ rel_path: path, state: 'prepared' }),
+    expect.objectContaining({ rel_path: path, action: 'create', state: 'prepared' }),
   )
   fixture.editConfig((config) => {
     config.projects[0].groups = []
@@ -522,9 +525,13 @@ test('A23 a prepared publication of revoked group memory is never replayed', asy
   ).exit
   expect(result.code, result.stderr).toBe(0)
   expect(existsSync(join(fixture.repo, path))).toBe(false)
+  expect(existsSync(join(fixture.repo, '.memory/groups/shared'))).toBe(false)
   expect(
     readFileSync(join(fixture.repo, '.memory/index.md'), 'utf8'),
   ).not.toContain('shared')
+  expect(
+    fixture.operations().filter((row) => row.state === 'prepared'),
+  ).toEqual([])
   fixture.verifyManaged()
 })
 
@@ -555,8 +562,11 @@ test('A23 preserves pending cleanup history across a crash before a projection d
   fixture.run('sync')
   expect(existsSync(join(fixture.repo, '.memory'))).toBe(false)
   expect(
-    readFileSync(join(fixture.repo, '.new-memory/index.md'), 'utf8'),
+    readFileSync(join(fixture.repo, '.new-memory/project/topics/projection-operations.md'), 'utf8'),
   ).toContain('Retained rule')
+  expect(
+    readFileSync(join(fixture.repo, '.new-memory/index.md'), 'utf8'),
+  ).toContain('project/topics/projection-operations.md')
   expect(fixture.operations()).toContainEqual(
     expect.objectContaining({ op_id: deletion?.op_id, state: 'committed' }),
   )

@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >=24](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 
-面向 Coding Agent 的 **Git 零侵入、跨项目分层记忆系统**。GhostMem 将已确认的项目规则、可检索的会话摘要以及去噪脱敏后的历史对话统一保存在本地 SQLite（WAL + FTS5）中：Agent 既可以直接读取投影到项目目录中的只读 Markdown 文件，也可以通过 6 个 MCP 工具按需分层检索与写入；关键长期规则的晋升由人类在 CLI 中审核把关。
+面向 Coding Agent 的 **Git 零侵入、跨项目分层记忆系统**。GhostMem 将已确认的项目规则、可检索的会话摘要以及去噪脱敏后的历史对话统一保存在本地 SQLite（WAL + FTS5）中：Agent 既可以直接读取投影到项目目录中的只读 Markdown 文件，也可以通过 6 个 MCP 工具按需分层检索与写入；用户可在 CLI 或 Web 页面审核候选记忆。
 
 ## 核心特性
 
@@ -17,15 +17,41 @@
   - **L3（`transcript` 去噪对话记录）**：增量归档、去除冗余工具输出并做密钥脱敏后的对话历史，支持按会话与轮次范围回溯
 - **单项目隔离 + 多项目 Group 共享**：项目间默认严格隔离，前后端或微服务关联仓库可通过 Group 共享契约与术语；未注册的嵌套 Git 仓库与 submodule 不会越权继承父目录记忆，原生支持 Git worktree。
 - **真正安全的 Git 零侵入**：通过仓库本地 `.git/info/exclude`（根锚定规则、多 worktree 安全并集）与可选 `.ignore` / `.rgignore` 实现 `git status` 零污染，绝不覆盖或隐藏用户已有的本地文件。
-- **多 Agent Hook + MCP 集成**：提供 6 个标准 stdio MCP 工具与严格的连接级 `AccessBoundary` 权限隔离；独立轻量 Hook 捕获入口（`dist/hook-entry.js` 不加载 SQLite/MCP/CLI）与带防注入围栏的 `SessionStart` 注入。
+- **公共记忆模板**：可被全局、分组或项目实时引用的可复用 L1 记忆包（`ghostmem template ...`、`ghostmem add --template`）。内置 4 套中文预设（前端、后端、API 设计、通用工程与 Git），按分类或领域专题嵌入引用范围的文档，修改后同步投影、MCP 与 `inject`。
+- **多 Agent Hook + MCP 集成（9 类客户端）**。提供 6 个 stdio MCP 工具、连接级 `AccessBoundary` 权限隔离、轻量 Hook 捕获和带防注入围栏的 `SessionStart` 注入。支持 Claude Code、Gemini CLI、Codex CLI、OpenCode、Pi、Antigravity、Cursor、VS Code 和 Claude Desktop。
 - **无 Daemon 同样完整可用**：提供可选轻量后台守护进程（`ghostmem daemon`），停止 Daemon 时 CLI、MCP、Hook 捕获与手动 `ghostmem flush` 全部正常工作。
+- **Portable + 本机记忆**：每条记忆将作用域与正交的 `portable` / `machine` locality 结合；独立加固的本地管理页面（`ghostmem ui`）将菜单划分为「概览 / 记忆中心 / 工作区 / 系统」，提供搜索测试、审核、项目、模板、记忆、对话归档与配置视图。
 
 ## 安装与快速开始
 
 运行环境要求：**macOS 或 Linux**、**Node.js >= 24.0.0**、**npm**、以及支持 worktree 的 **Git**。
 
+### 直接安装（免编译）
+
+推荐方式，直接从 npm 全局安装：
+
 ```sh
-# 从源码构建并全局安装
+npm install -g ghostmem
+```
+
+临时体验，无需安装：
+
+```sh
+npx -y ghostmem --help
+npx -y ghostmem mcp
+```
+
+> Hook 场景建议使用全局安装的 `ghostmem`，以保证注册的绝对路径稳定且启动更快。
+
+从 GitHub Release tarball 直接安装（无需 clone 与编译）：
+
+```sh
+npm install -g https://github.com/fengbingjian/ghost-mem/releases/latest/download/ghostmem-latest.tgz
+```
+
+### 从源码构建安装（适合贡献者或体验未发布变更）
+
+```sh
 git clone https://github.com/fengbingjian/ghost-mem.git
 cd ghost-mem
 npm ci && npm run build
@@ -44,6 +70,12 @@ ghostmem inject
 ghostmem review
 ```
 
+### Git 仓库自动接入
+
+Coding Agent 接入后，首次在新 Git 仓库调用 GhostMem MCP 时会自动登记仓库根目录，从子目录启动也适用。默认 `full` 模式生成 `.memory/` 并使用 Git 本地忽略规则。可在 **系统 > 系统设置** 或通过 `ghostmem config set integration.auto_register_mode mcp-only` 改为仅 MCP 模式，仓库内不会写入文件。运行 `ghostmem config set integration.auto_register false` 可关闭自动接入。
+
+自动接入只使用 MCP 连接的启动目录、显式 `--cwd` / `GHOSTMEM_CWD` 或客户端声明的根目录。若连接依赖 MCP roots，空列表代表撤销访问。`ghostmem unlink` 后该目录须手动重新链接。工作树与 `origin` 标识相同的检出目录可共享项目 UUID。仓库标识使用小写主机名与仓库路径，例如 `github.com/org/repo`，不会保存 URL 中的访问凭据。
+
 ### Git 链接模式与文件安全
 
 `link` 默认使用 `full` 模式；如果希望仓库目录完全不落任何文件，可使用 `--mode mcp-only`。
@@ -52,12 +84,19 @@ ghostmem review
 - **`projection-only`**：生成 `.memory/` 投影并维护本地 `info/exclude`，跳过搜索覆盖文件。
 - **`mcp-only`**：不在仓库内写入任何文件，仅通过 MCP 与 Hook 使用记忆。
 
+项目有 1–6 条可见核心记忆，且没有领域专题、分组、引用和当前机器的本机记忆时，完整正文可以收录在 `.memory/index.md`。文件须同时符合配置的索引预算以及 120 行、4000 字节的上限。空项目只生成空知识地图。
+
+其他项目采用混合索引。知识地图优先保留外置文档入口和引用来源，再按当前项目偏好、其他项目文档、分组、单向引用的顺序内联短文档。多个引用来源轮流分配预算。每份内联文档只在 `index.md` 中保留完整正文，搜索、预览和草稿路径使用同一布局。核心摘要只取未内联条目。本机记忆和分组成员关系始终独立存放。
+
+可在系统设置中调整策略，也可执行 `ghostmem config set projection.inline_doc_max_entries 3`。`projection` 下的四项均为整数。`index_max_lines` 为 40–500 行，默认 200。`index_max_bytes` 为 2048–32768 B，默认 12288 B。`inline_doc_max_entries` 为 0–20 条，默认 3。`inline_doc_max_bytes` 为 0–8192 B，默认 3072 B。任一内联上限设为 0 即关闭混合内联，保留小项目全紧凑模式。工作区导入沿用目标机器的策略。Hook 只提供便携记忆提示和索引入口，含安全包装最多 120 行、5700 B。
+
 遇到 Git 已跟踪路径、用户已有的未托管文件（包括未跟踪 `.ignore`）、符号链接或同仓库其他 worktree 冲突时，GhostMem 不会覆盖或隐藏用户文件，而是自动降级到更安全模式或中止发布并给出提示（可查看 `stderr` 与 `ghostmem status`）。请勿直接手工修改投影生成的 Markdown 文件；被修改的文件会被安全保留，移走后执行 `ghostmem sync` 即可恢复同步。
 
 ### 多项目 Group 共享与 Worktree
 
 ```sh
-ghostmem group create platform
+ghostmem group create platform --description 'Web 和移动端共用支付接口。'
+ghostmem project edit payments --description '负责结算、支付和支付回调。'
 ghostmem group add platform --project payments
 ghostmem add --group platform --title '接口兼容' --content '保持 v1 接口字段向后兼容。'
 ghostmem link /path/to/another-worktree --project payments
@@ -65,24 +104,93 @@ ghostmem group remove platform --project payments
 ghostmem unlink /path/to/another-worktree
 ```
 
-Project 与 Group 均采用不可变 UUIDv7 身份标识。对曾解绑的目录使用 `--project NAME_OR_ID` 重新链接即可无缝保留历史记忆与会话归属。支持 `group rename OLD NEW`、`group list` 与 `group delete NAME`；删除后重新创建同名 Group 会分配全新的 UUID，绝不会错误继承旧 Group 的历史记忆。嵌套 Git 仓库需单独授权；已注册仓库的未绑定 worktree 可继承只读访问，显式执行 `ghostmem link` 后才生成本地投影文件。
+Project 与 Group 均采用不可变 UUIDv7 身份标识。对曾解绑的目录使用 `--project NAME_OR_ID` 重新链接即可无缝保留历史记忆与会话归属。支持 `group rename OLD NEW`、`group list` 与 `group delete NAME`；删除后重新创建同名 Group 会分配全新的 UUID，绝不会错误继承旧 Group 的历史记忆。嵌套 Git 仓库需单独授权。工作树可以通过自动接入或 `ghostmem link` 绑定到原项目并生成独立投影。
+
+每个分组的 `.memory/groups/<slug>/members.md` 位于知识地图和文件预览的分组入口，展示协作关系、成员职责、可用的规范化仓库地址及本机绑定目录。项目视图将「当前项目」置顶。MCP-only 项目可通过 `memory_context` 查看相同的拓扑，范围限于授权项目所属分组。便携导出不包含绑定目录。
+
+可使用 `group edit --description`、`link --description` 或工作区的分组和项目详情维护说明。传入空说明可清除已有内容。
+
+## 项目级单向记忆引用
+
+`web → payments` 表示 `web` 可以只读使用 `payments` 自身的生效核心记忆，范围包括可移植记忆和当前机器的本机记忆。情景记忆、对话记录、候选、历史版本、来源项目的分组与模板、间接引用及其他机器的本机记忆均不共享。
+
+```sh
+ghostmem project link-memory payments --project web
+ghostmem project list-links --project web
+ghostmem project list-links --incoming --project payments
+ghostmem search checkout --project web --scopes linked
+ghostmem project unlink-memory payments --cwd /path/to/web
+```
+
+CLI 支持项目名和 UUID，尚未绑定目录的项目也可参与引用。在 **项目目录 → 项目详情 → 项目引用**，可使用「选择已有项目」接收核心记忆，或用「链接给已有项目」把当前项目的核心记忆共享给所选项目。两处均支持多选，可直接查看预览、取消引用或取消分享。解绑目录会保留项目及其引用。`ghostmem project delete NAME` 会显示删除项目涉及的关系，使用预览中的 `--apply CONFIG_HASH` 才执行删除。
+
+MCP 默认搜索直接引用的项目，使用 `scopes: ['linked']` 可仅检索引用来源。结果保留原始项目 ID，并标记来源和只读。按记忆 ID 读取适用相同授权。引用内容在来源项目中维护，短文档可内联至 `.memory/index.md`，外置文档位于 `.memory/links/<名称>-<哈希>/`。本机引用记忆位于 `.memory/local/links/<名称>-<哈希>.md`。取消引用后，后续请求立即失去该读取授权。用户修改、被 Git 跟踪或目录当前不可访问的投影文件会报告清理冲突或待处理状态。
+
+工作区导出保留逻辑引用关系和可移植记忆。执行 `ghostmem import FILE --dry-run` 可预览关系及其开放的核心记忆数量，包括目标工作区已经存在的本机记忆。新增关系需使用 `--allow-project-links` 或在 Web 导入中单独勾选确认。如需按预览哈希应用，先使用 `--dry-run --allow-project-links`，再以 `--allow-project-links --expected-plan-hash HASH` 应用。便携包中的核心记忆按七个标准分类 ID 校验。导入预览会提示领域专题建议，并保留原值。
+
+## 公共记忆模板
+
+```sh
+ghostmem template presets
+ghostmem template install frontend
+ghostmem template create '代码审查规范' --slug code-review --description '跨项目共享审查规则'
+ghostmem template attach frontend --project payments
+ghostmem template attach frontend --group platform
+ghostmem template attach frontend --global
+ghostmem add --template frontend --title '状态与数据流隔离' --content '服务端数据交给查询缓存管理。'
+ghostmem template detach frontend --project payments
+```
+
+模板记忆固定为核心 L1（`scope_type: template`，支持 `portable` / `machine`）。分组引用的模板嵌入该分组文档。项目直接引用和已启用的全局引用嵌入项目文档，关联分组已引用的模板会在项目层去重。文档标注模板来源，重命名会更新标注。取消引用会移除该引用带来的条目，删除模板会清理配置引用。`template create/rename/delete` 与 `attach/detach` 也可在页面 **记忆中心 > 公共模板** 操作，并带配置哈希并发校验。
+
+内置 4 套中文预设（`ghostmem template presets` / `template install <slug|all>`）：
+
+| 预设 | 内容 |
+| --- | --- |
+| `frontend` · 前端开发规范 | 状态与数据流隔离、组件职责与交互边界、异步请求与错误处理 |
+| `backend` · 后端服务规范 | 输入校验与错误模型、数据库事务与幂等性、日志脱敏与可观测性 |
+| `api-design` · API 设计契约 | 统一响应与错误码、版本兼容与分页约定、鉴权与幂等请求头 |
+| `engineering-basics` · 通用工程与 Git 规范 | 变更范围与最小提交、自动化验证门禁、密钥与配置安全 |
 
 ## 客户端接入与 MCP 配置
 
+运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
+
+1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，并按项目、获准读取的全局、所属分组顺序内嵌最多 6 条便携核心工作偏好。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式都会引导 Agent 开工前读取 `.memory/index.md`，按需查阅索引所列文档，并通过 MCP 检索和写入记忆。
+2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
+
+CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 9 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
+
 ```sh
-ghostmem init --agents claude,gemini,codex --dry-run
-ghostmem init --agents claude,gemini,codex
-ghostmem init --agents claude,gemini,codex --uninstall
+ghostmem config get integration.instruction_mode
+ghostmem config set integration.instruction_mode project  # 或 global
+ghostmem init --agents opencode,pi --dry-run
+ghostmem init --agents opencode,pi
+ghostmem init --agents opencode --uninstall
+ghostmem init --backups
+ghostmem init --rollback <backupId>
 ```
 
-不传 `--agents` 时默认选择全部三类客户端。建议先用 `--dry-run` 预览变更。JSON 配置文件需为严格 JSON（含注释的 JSONC 会被拒绝并原样保留）。`npm install` 阶段不会自动修改任何客户端配置。Hook 中写入的是绝对路径，移动 Node 或安装位置后请重新执行 `init`。可使用 `--with-global-instructions` 向 Codex 的 `AGENTS.md` 追加带标记的引导块，使用 `--experimental-hooks` 启用实验性 Codex Hooks。
+接入、关闭与切换前，GhostMem 会将受影响的文件备份至 `~/.ghostmem/client-backups/`（或 `$GHOSTMEM_HOME/client-backups`）。模式切换将设置与说明文件合并至一份备份。回滚恢复原文件的字节和权限，并删除该操作新建的文件。
 
-| 客户端 | v0.1 支持情况 |
+| Agent / MCP 客户端 | 接入方式 |
 | --- | --- |
-| **Claude Code** | 已通过协议样本测试：用户级 MCP 配置、纯文本防注入围栏 `SessionStart`，以及静默 `Stop` / `PreCompact` / `SessionEnd`（增量解析项目 JSONL 对话日志） |
-| **Gemini CLI** | 已通过协议样本测试：MCP 配置、JSON 格式 `SessionStart`（`additionalContext`）及 `{}` 捕获响应（`AfterAgent` / `PreCompress` / `SessionEnd`）。Worker 支持 `~/.gemini/tmp/**/chats/*.json` 快照，缺少 `transcript_path` 时自动降级提示手动 `ingest` |
-| **Codex CLI** | 已通过 MCP TOML 样本测试；原生 Hooks 为实验性支持（`--experimental-hooks`）；支持手动 `ghostmem ingest` |
-| **Cursor / VS Code / 通用 MCP** | 使用下方标准 stdio MCP 配置；已基于官方 MCP SDK 验证协议 |
+| **Claude Code** | 用户级 MCP 配置、防注入围栏 `SessionStart` 与静默 `Stop` / `PreCompact` / `SessionEnd` 捕获（项目 JSONL 对话日志） |
+| **Gemini CLI** | MCP、JSON 格式 `SessionStart`（`additionalContext`）与 `{}` 捕获响应（`AfterAgent` / `PreCompress` / `SessionEnd`）；支持 `~/.gemini/tmp/**/chats/*.json` 快照，缺少 `transcript_path` 时降级提示手动 `ingest` |
+| **Codex CLI** | MCP TOML 配置和原生捕获 Hook（实验性），也支持手动 `ghostmem ingest` |
+| **OpenCode** | 写入 `opencode.json` 的 `mcp.<name>` 本地命令格式；全局指令文件 `~/.config/opencode/AGENTS.md`（已在本机 `opencode v2.6.0` 实测通过） |
+| **Pi** | 写入 `~/.pi/agent/mcp.json`（`mcpServers.<name>`）；全局指令文件 `~/.pi/agent/AGENTS.md`（支持 `PI_CODING_AGENT_DIR`） |
+| **Antigravity（`agy`）** | 写入 `~/.gemini/config/mcp_config.json` |
+| **Cursor** | 写入 `~/.cursor/mcp.json` |
+| **VS Code** | 写入 VS Code User `mcp.json`（`servers.<name>` 格式） |
+| **Claude Desktop** | 写入 `claude_desktop_config.json` |
+
+Claude Code、Gemini CLI、Codex CLI 支持通过 `hooks.agents.<id>`（`claude-code`、`gemini-cli`、`codex-cli`）按 Agent 开关记忆注入，可在 **系统 > Agent 接入** 或 CLI 中调整：
+
+```sh
+ghostmem config set hooks.agents.claude-code false
+ghostmem config set hooks.agents.gemini-cli true
+```
 
 ```json
 {
@@ -98,6 +206,8 @@ ghostmem init --agents claude,gemini,codex --uninstall
 ### MCP 工具集
 
 GhostMem 通过 stdio 暴露 6 个 MCP 工具：`memory_context`、`memory_search`、`memory_read`、`memory_save`、`memory_update`、`memory_review`。
+
+无论项目是否已链接，`memory_context` 都在 `policies` 下返回 `allow_global_read` 和 `core_approval`。`memory_search` 支持按七个核心分类 ID 筛选。使用 `memory_update` 时传入记忆 ID 和要修订的字段，如 `category` 或 `topic`。
 
 - 检索历史对话时，在 `memory_search` 中传入 `layers: ["transcript"]`，再用 `memory_read` 传入 `session_id`（以及可选的 `turn_start` / `turn_end` 范围）读取去噪轮次。
 - MCP 连接授权边界严格按优先级判定：启动显式绑定（`--project UUID`、`--cwd PATH`、`GHOSTMEM_PROJECT`、`GHOSTMEM_CWD`）→ 客户端提供的 MCP roots → 可靠已绑定的启动目录 → 受限模式（仅允许诊断信息）。工具调用中传入的 `cwd` 只能在已授权边界内收敛，无法伪造目录越权访问其他项目。
@@ -119,17 +229,108 @@ ghostmem archive MEMORY_ID
 
 手动 `ingest` 支持 JSONL、Snapshot JSON 与 Markdown 格式。捕获 Hook 仅向 `~/.ghostmem/inbox/` 原子写入白名单字段的 UUIDv7 信封，不打开 SQLite。执行 `ghostmem flush` 可同步处理待办队列（`Stop` 等事件会自动安排最多两次延迟 3 秒的补读，以应对客户端异步落盘延迟）。如需后台持续处理，可通过 `ghostmem daemon start` / `status` / `stop` 管理可选轻量守护进程（排障可使用 `daemon start --foreground`）。
 
-通过 MCP 写入的项目级 `episodic` 记忆会立即生效；`core` 长期规则默认以 `candidate` 状态进入审核队列，由人类通过 CLI 审核批准。如需允许 MCP 直接写入项目级 `core` 记忆，可显式配置 `ghostmem config set scopes.allow_mcp_direct_project_core true`；Group 与 Global 级核心规则始终需要人工 CLI 确认。MCP 的 `memory_review` 为只读列表接口。
+通过 MCP 新增的项目级 `episodic` 记忆立即生效。在系统设置中选择 MCP 核心记忆审核策略，或执行 `ghostmem config set scopes.core_approval preferences`。`scopes.core_approval` 对 `memory_save` 和 `memory_update` 采用同一套规则。
+
+| 模式 | 核心记忆直接生效的条件 |
+| --- | --- |
+| `agent`（默认） | Agent 提交的核心记忆可直接生效，无需用户明确确认。 |
+| `all` | 用户明确确认（`user_confirmed: true`），且未引入新专题。 |
+| `preferences` | 满足 `all` 的条件，且分类为 `preferences`。修订前后的分类都必须为 `preferences`。 |
+| `none` | 所有核心记忆增改均需人工审核。 |
+
+所有模式下，`needs_review: true`、`user_confirmed: false` 或 `confidence < 0.7` 均会触发人工审核。目标作用域内没有该专题的可见生效核心记忆时，视为新专题。直接生效的写入会触发投影同步，用户明确确认时记录 `user_explicit`，其余情况记录 `agent_auto`。启发式提取始终生成待审核的 `candidate`。公共模板由人工维护。MCP 的 `memory_review` 只读列出候选。Agent 应简洁忠实地保留用户原意。
 
 ## 本地数据管理与安全边界
 
 `~/.ghostmem/config.yaml` 是活动项目、目录绑定、Group 成员关系与策略配置的唯一真源，支持手工编辑或通过 `ghostmem config show` / `validate` / `get <key>` / `set <key> <value>` 管理。手工编辑配置对新请求立即生效；若 Daemon 未运行，请执行 `ghostmem sync` 清理或同步本地 `.memory/` 文件。`ghostmem inject` 始终实时查询当前有效配置与数据库，不信任可能过期的磁盘索引文件。
 
+使用 `ghostmem --version` 查看产品版本。SQLite 数据库要求 `user_version = 1` 和 `renderer_version = 1`。CLI 和 MCP 会拒绝版本不符的数据库，`ghostmem inject` 会静默跳过。
+
 - `ghostmem doctor --rebuild`：重建两张 FTS5 索引并校验 SQLite 完整性。
-- `ghostmem backup [new-directory]`：保存 SQLite 在线快照与 `config.yaml`（不含待处理 inbox 事件，请妥善保管备份隐私）。
-- `ghostmem export [new-file]`：将当前项目的记忆、会话与去噪对话导出为 JSON。
+- `ghostmem backup [directory]` 创建完整同机备份，包含 `memory.db` 在线快照、`config.yaml`、`machine.json` 和 `manifest.json`（`version: 1`）。请妥善保管，待处理的 inbox 事件不在备份范围内。
+- `ghostmem export --all` 将工作区便携包写入标准输出。指定新文件名即可保存到磁盘。
 
 **安全说明**：GhostMem 是本地单用户工具。同一操作系统用户下的恶意进程仍可直接读取 `~/.ghostmem/memory.db` 或修改文件权限；`.memory/` 的 `0444` 只读权限用于防误改，并非操作系统级强制隔离。敏感信息脱敏为尽力而为机制，请避免主动导入明文凭据。防注入围栏用于向模型标注不可信参考数据。SQLite `WAL + synchronous=NORMAL` 可可靠抵御进程崩溃，但突发断电可能回滚最近尚未 checkpoint 的事务。
+
+## 本机记忆（`locality: portable | machine`）
+
+GhostMem 将 **scope**（`project` / `group` / `global`）与 **locality**（`portable` / `machine`）视为两个正交维度。每条记忆只有一个作用域和一个 locality：
+
+- **`portable`**（手工写入默认值）：可跨机器共享并随工作区便携包导出，不绑定任何机器 ID。
+- **`machine`**：在服务端绑定到 `~/.ghostmem/machine.json` 中的机器身份（`machine_id` 与可编辑的 `label`）。只有解析到同一机器 ID 的进程才能列出、检索、读取、注入、投影、审核它。L3 对话、转录来源、提取任务以及自动生成的 L2 `session_summary` 始终为本机记忆。
+
+```sh
+ghostmem machine show
+ghostmem machine label mac-studio-a
+ghostmem add --cwd /path/to/repo --title '外接盘路径' \
+  --content '大数据集统一放在 /Volumes/example/datasets。' \
+  --tier core --locality machine
+```
+
+使用 `--locality machine` 创建本机记忆。本机核心记忆只在所属机器上聚合到 `.memory/local/project.md` 和 `.memory/local/groups/<slug>.md`。便携核心记忆按项目或分组归入七个分类（`overview`、`architecture`、`conventions`、`operations`、`contracts`、`pitfalls`、`preferences`），设置 `--topic` 时归入对应范围的 `topics/`。`preferences`（工作偏好）涵盖工作流、回复风格、Git 提交和协作习惯。开启 `scopes.allow_global_read` 时，便携全局核心记忆嵌入项目对应分类或领域专题文件，位于项目条目之后。同一机器的全局本机记忆汇入 `.memory/local/project.md`，分组预览仍保持分组范围。`ghostmem search` 支持按 `--category` 和 `--topic` 筛选，`.memory/index.md` 优先摘要便携偏好。
+
+核心记忆的分类 ID 必须精确匹配，区分大小写，首尾不能有空格。新增时省略 `category` 默认使用 `conventions`，更新时省略则沿用原分类。项目级 `episodic` 记忆可使用 `debug` 等自定义分类。将其移至非项目作用域时会升级为核心记忆，必须显式指定核心分类。自动生成的 `session_summary` 禁止通过移动升级。
+
+分类按知识类型选择。操作步骤、发版与运维 SOP、常用命令、工具链、环境配置和脚本用法归入 `operations`（操作与工具）。领域专题默认留空，仅用于值得跨分类聚合的长期业务、功能或子系统，如 `payment`、`auth`、`servers`。零散关键词用标签。写入和导入预览遇到 `decisions`、`rules`、`playbooks`、`project-map` 等文档类型时会给出建议。网页可一键切换分类并清空领域专题，也可原样保存。
+
+**启发式提取与人工审核**：在 `ingest` 与 Hook 驱动的提取过程中，候选文本若包含本机信号（例如 `/Volumes/`、`/private/`、`/var/folders/`、`/tmp/`、Windows 盘符、`本机` / `这台机器` / `此设备`、`localhost:<port>` / `127.0.0.1:<port>` / `[::1]:<port>`）会被提议为本机记忆；自动摘要与 L3 对话始终为本机记忆。对于新提案，人类审核可通过 `ghostmem review --approve <id> --locality portable|machine` 覆盖提议的 locality；修订提案继承原 locality。`ghostmem update <id> --locality portable|machine`（以及管理页面的 Copy locality 操作）会创建独立记忆，而不是静默切换既有记录的 locality。启发式规则仅用于提取候选分类：**portable 是数据模型与 locality 语义上的保证，GhostMem 不声称能够识别用户或 Agent 主动写入 portable 自由文本中的路径或机器专属细节**；审核时的显式覆盖是兜底手段。
+
+### 迁移便携工作区
+
+`config.yaml` 预留 `workspace: { id: default, name: default }`。每套安装使用一个工作区，`doctor` 和 MCP `memory_context` 会返回工作区身份。
+
+```sh
+ghostmem export --all workspace.json
+ghostmem import workspace.json --dry-run
+ghostmem import workspace.json --on-conflict skip
+```
+
+`WorkspaceBundle v1`（`bundle_version: 1`）包含逻辑项目、分组、模板、引用关系以及生效中的便携笔记和规则。每个项目都包含 `linked_projects` 数组，无引用时为空数组。便携包排除目录绑定、机器 ID、本机记忆、自动摘要和对话记录。检测到凭据或本机路径时，导出和导入会终止。CLI 和 Web 导出均以 UTF-8 编码计量，上限为 16 MiB。超过 1 MiB Web 请求上限时请用 CLI 导入，CLI 支持最大 16 MiB 的便携包。
+
+导入会增量合并分组关系与模板引用，保留目标绑定和本机策略，重复导入同一份包不会改动数据。新项目可在首次使用 MCP 时通过 Git 远端自动绑定，也可执行 `ghostmem link <path> --project <id>`。`--on-conflict update` 可更新符合条件的同 ID 记忆和实体元数据。跨工作区 ID 导入须显式指定 `--allow-cross-workspace`。
+
+## 本地 Web 管理页面（`ghostmem ui`）
+
+```sh
+ghostmem ui [--host 127.0.0.1] [--port 37777] [--no-open] [--no-auth] [--allow-root <dir>...]
+# 可选显式开放到可信局域网：
+ghostmem ui --host 0.0.0.0
+```
+
+`ghostmem ui` 启动独立生命周期的本地管理页面进程（不提供 `daemon --ui`；关闭 UI 不会停止 daemon，停止 daemon 也不会关闭 UI）。默认只监听 `127.0.0.1` 并开启令牌与会话权限校验（`ui.auth: true`）；`--host 0.0.0.0`（仅建议可信局域网）与 `--no-auth` / `ghostmem config set ui.auth false`（关闭令牌/会话/CSRF 校验，适合受信任的个人设备，允许直接打开和刷新页面，可用 `--auth` 临时强制开启）均为显式可选参数，启动时会打印安全提示。`--port 0` 选择临时端口，`--no-open` 阻止自动打开浏览器，可重复的 `--allow-root <dir>` 限制页面允许链接的目录（已绑定的项目目录仍然允许）。终端会打印一次性启动地址，例如 `http://127.0.0.1:37777/#token=...`（关闭权限校验时打印无令牌直连地址）。
+
+使用以下命令，可在每个 GhostMem 数据目录下常驻一个托管 UI 实例。
+
+```sh
+ghostmem ui start --port 37777 --no-open
+ghostmem ui status
+ghostmem ui restart --no-open
+ghostmem ui stop
+```
+
+`ui start` 默认后台启动并返回 JSON。重复启动会返回当前状态和 `alreadyRunning: true`。开启认证时，从首次启动结果中的 `launch` 打开一次性地址。`ui status` 提供访问地址和日志路径，凭据仅随本次启动返回。`ui restart` 默认沿用当前监听地址、实际端口、认证设置和允许目录，显式传入的参数优先。可用 `--port 0` 重新选取临时端口，或用 `--auth` / `--no-auth` 更新认证设置。`ui start --foreground` 可在前台运行托管实例，直接执行 `ghostmem ui` 仍是独立的前台启动方式。
+
+页面左侧菜单按业务分组：顶部直达 **概览**；**记忆中心** 包含 **记忆库 / 搜索测试 / 待审核 / 公共模板 / 对话归档**；**工作区** 包含 **项目目录 / 项目分组**；**系统** 包含 **Agent 接入 / 系统设置**。顶部面包屑与页面空状态、引导跳转文案使用同一套名称。
+
+1. **概览**：daemon 状态、inbox 深度、项目/分组数量、待审核候选、可见记忆、任务与投影状态。
+2. **记忆中心 > 记忆库**：顶部一级来源分段切换 **全部 / 手动设置（用户主动设定）/ 程序添加（Agent MCP 写入与自动提取，仅限项目/分组作用域）**；作用域筛选覆盖 全部 / 全局 / 分组级 / 项目级（公共模板归属 **公共模板** 页，可在记忆库直接引用），并可叠加分类、领域专题、项目、层级、存储方式、状态与全文搜索。列表行与详情抽屉元数据展示来源标签（`manual` → 手动、`mcp` → MCP 写入、`heuristic` → 自动提取、`import` → 导入）；后端 `GET /api/memories?origin=manual|auto` 支撑该筛选，未知值返回 `400`。
+3. **记忆中心 > 搜索测试**。以所选项目的 MCP 视角或全部工作区管理视角运行只读 `memory_search`。可筛选层级、作用范围、分类和领域专题，选择正文或摘要，并查看 FTS 分词、耗时、投影路径和原始结果。会话检索仅在项目视角可用。
+4. **记忆中心 > 待审核**：查看与批准/拒绝候选，为新提案调整 `portable` / `machine`、目标级别、分类与领域专题，侧边栏保留未处理计数红点徽章。
+5. **记忆中心 > 公共模板**：导入 4 套内置预设、新建/编辑/删除模板、管理全局/分组/项目引用与模板核心记忆。
+6. **记忆中心 > 对话归档**：查看当前机器会话、去噪轮次与自动摘要；其他机器的会话与证据绝不会返回。
+7. **工作区 > 项目目录**：在允许根目录内链接/解绑目录、查看绑定与投影状态，并以文件树 + 阅读/Markdown 原文双视图预览聚合后的 `.memory/` 文档。 投影预览使用 `GET /api/projection-preview`。
+8. **工作区 > 项目分组**：创建/重命名/删除分组、管理成员项目与模板引用，并以文件树预览组内聚合文档。
+9. **系统 > Agent 接入**。选择告知方式，一键接入 9 类客户端，预览配置、控制 Hook 并回滚备份。
+10. **系统 > 系统设置**。编辑策略和机器标签，下载工作区便携包，预览并确认导入，或创建完整备份。`GET /api/export?scope=workspace` 下载 `ghostmem-workspace-v1.json`。
+
+**安全边界**：
+
+- **默认仅回环 + 精确 Host/Origin**：默认只绑定 `127.0.0.1`，仅接受 `Host: 127.0.0.1:<port>`。显式传入 `--host 0.0.0.0` 时，允许的 Host 仅扩展为 `localhost:<port>` 与本机局域网 IP，任意其他 Host/Origin 仍返回 `403`。`POST`/`PATCH`/`DELETE` 等变更请求必须携带完全一致的 Origin（否则 `403`）与 `Content-Type: application/json`（否则 `415`），请求体上限 1 MiB。
+- **URL fragment 一次性 bootstrap token**：启动地址在 URL fragment 中携带随机令牌（`#token=...`），有效期 120 秒。fragment 不会随 HTTP 请求发送，前端会立即用 `history.replaceState` 将其从浏览器历史中清除。`POST /api/auth/bootstrap` 只能兑换一次，重复兑换同一 token 返回 `401`。
+- **Cookie + 内存会话证明 + CSRF**：bootstrap 设置 `HttpOnly; SameSite=Strict` Cookie，并返回只驻留页面 JavaScript 内存的 `sessionProof` 与 `csrfToken`。需要认证的 API 调用必须同时携带 Cookie 与 `X-GhostMem-Session: <sessionProof>`（仅带 Cookie 返回 `401`）；变更请求还必须携带 `X-GhostMem-CSRF: <csrfToken>`（缺失或错误返回 `403`）。页面刷新会丢失内存证明，且刻意禁用仅凭 Cookie 恢复凭据：请重启前台 UI，或用 `ghostmem ui restart` 重启托管实例，获取新的一次性启动地址并重新认证。重启服务会同时使 token 与全部会话失效。
+- **严格 CSP 与安全渲染**：HTML/JS/CSS 响应头包含 `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`，以及 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`。前端无内联脚本、不使用 `innerHTML`，所有值通过 DOM 文本接口渲染。工作区导入仅接受经过校验的 JSON 便携包，确认导入前需生成有效预览。
+
+工作区便携包的测试位于 `test/workspace-bundle.test.ts`。构建后可运行 `node scripts/verify-opencode-workspace.mjs`，验证两个 Git 仓库的真实 OpenCode MCP 连接并生成 `artifacts/verification.json`。有可用的隔离本地模型时，脚本还会验证工具调用。
 
 ## 相关文档与开源协议
 

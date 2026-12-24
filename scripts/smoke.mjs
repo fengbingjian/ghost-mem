@@ -1,8 +1,11 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import http from 'node:http'
 import {
   mkdtempSync,
   rmSync,
   readFileSync,
+  writeFileSync,
   mkdirSync,
   readdirSync,
 } from 'node:fs'
@@ -21,6 +24,8 @@ try {
           }),
         )[0].filename,
       )
+  // Keep npm from selecting a parent package when the temporary root contains a project.
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({ private: true }))
   const env = {
     ...process.env,
     GHOSTMEM_HOME: join(cwd, 'state'),
@@ -47,6 +52,11 @@ try {
     hook = join(cwd, 'node_modules/ghostmem/dist/hook-entry.js')
   assert.match(exec(cli, ['--help']), /Usage: ghostmem/)
   console.log('ghostmem --help OK')
+  for (const file of ['dist/ui/index.html', 'dist/ui/app.js', 'dist/ui/app.css']) assert.ok(existsSync(join(cwd, 'node_modules/ghostmem', file)), `packed UI asset missing: ${file}`)
+  const ui = spawn(cli, ['ui', '--port', '0', '--no-open'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const launch = await new Promise((resolve, reject) => { let out = ''; const timer = setTimeout(() => reject(Error('UI launch timeout')), 10000); ui.stdout.on('data', (d) => { out += d; const m = /GhostMem UI: (http:\/\/127\.0\.0\.1:\d+\/)/.exec(out); if (m) { clearTimeout(timer); resolve(m[1]) } }); ui.once('exit', (code) => reject(Error('UI exited ' + code))) })
+  const status = await new Promise((resolve, reject) => http.get(launch, (res) => { res.resume(); resolve(res.statusCode) }).on('error', reject))
+  assert.equal(status, 200); ui.kill('SIGTERM'); console.log('packed ghostmem ui OK', launch)
   const report = JSON.parse(exec(cli, ['doctor']))
   assert.equal(report.fts5, 'ok')
   console.log('ghostmem doctor', report)

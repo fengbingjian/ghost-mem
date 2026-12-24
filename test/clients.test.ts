@@ -41,6 +41,7 @@ const envelopeFields = [
   'external_session_id',
   'cwd',
   'captured_project_id',
+  'captured_machine_id',
   'transcript_path',
   'ts',
 ].sort()
@@ -169,17 +170,17 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
     '--agents',
     'claude,gemini,codex',
     '--experimental-hooks',
-    '--with-global-instructions',
+    '--instructions', 'global',
   ]
   const dryRun = JSON.parse(node([cli, 'init', ...flags, '--dry-run']).stdout)
   expect(dryRun).toMatchObject({ dryRun: true, uninstall: false })
-  expect(dryRun.files).toHaveLength(originals.size + 1)
+  expect(dryRun.files).toHaveLength(originals.size + 3)
   for (const [path, contents] of originals)
     expect(readFileSync(path, 'utf8')).toBe(contents)
   expect(existsSync(codexHooks)).toBe(false)
   expect(existsSync(stateHome)).toBe(false)
 
-  node([cli, 'init', '--agents', 'codex'])
+  node([cli, 'init', '--agents', 'codex', '--instructions', 'none'])
   expect(existsSync(codexHooks)).toBe(false)
   expect(readFileSync(codexInstructions, 'utf8')).toBe(instructionsBefore)
   node([cli, 'init', ...flags])
@@ -414,12 +415,17 @@ test('A13 client capture fixtures archive Claude JSONL, Gemini snapshot JSON, an
     expect(statSync(path).mode & 0o777).toBe(0o600)
   }
   node([cli, 'flush'])
-  const archived = JSON.parse(node([cli, 'export']).stdout)
+  const db = new DatabaseSync(join(stateHome, 'memory.db'), { readOnly: true })
+  const archived = {
+    sessions: db.prepare('SELECT * FROM sessions').all(),
+    turns: db.prepare('SELECT * FROM session_turns').all(),
+  }
+  db.close()
   expect(archived.sessions).toHaveLength(3)
   expect(archived.turns).toHaveLength(6)
   for (const { source, name } of sources) {
     const session = archived.sessions.find(
-      (s: { source_agent: string }) => s.source_agent === source,
+      (s) => s.source_agent === source,
     )
     expect(session).toMatchObject({
       external_session_id: inputs[source].session_id,
@@ -428,7 +434,7 @@ test('A13 client capture fixtures archive Claude JSONL, Gemini snapshot JSON, an
     })
     expect(
       archived.turns.filter(
-        (turn: { session_id: string }) => turn.session_id === session.id,
+        (turn) => turn.session_id === session!.id,
       ),
     ).toEqual(
       expect.arrayContaining([

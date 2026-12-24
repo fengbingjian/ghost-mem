@@ -41,6 +41,10 @@ beforeEach(() => {
   env = {
     ...process.env,
     HOME: root,
+    XDG_CONFIG_HOME: join(root, '.config'),
+    CLAUDE_CONFIG_DIR: join(root, '.claude'),
+    CODEX_HOME: join(root, '.codex'),
+    OPENCODE_CONFIG: join(root, '.config', 'opencode', 'opencode.json'),
     GHOSTMEM_HOME: home,
     GHOSTMEM_CWD: '',
     GHOSTMEM_PROJECT: '',
@@ -259,9 +263,10 @@ test('A03 CLI rejects a stale review list and a blocked write without side effec
     scope_type: 'group',
     scope_id: gid,
     tier: 'core',
-    category: 'rule',
+    category: 'conventions',
     title: 'sensitive',
     content: 'private candidate',
+    needs_review: true,
   })
   expect(pending.isError).not.toBe(true)
   expect(raw('review')).toContain('sensitive')
@@ -350,7 +355,7 @@ test('daemon prunes only unchanged UUIDv7 receipts and never follows processed s
   expect(rows('SELECT * FROM processed_envelopes')).toHaveLength(2)
 })
 
-test('CLI configuration, versioning, FTS maintenance, backup and project export', () => {
+test('CLI configuration, versioning, FTS maintenance, backup and workspace export', () => {
   run('link', '--mode', 'mcp-only')
   attach()
   run('group', 'create', 'second')
@@ -368,7 +373,7 @@ test('CLI configuration, versioning, FTS maintenance, backup and project export'
   const copy = new DatabaseSync(join(dir, 'memory.db'), { readOnly: true })
   expect(copy.prepare('SELECT * FROM memories').all()).toHaveLength(2)
   copy.close()
-  expect(run('export').memories).toHaveLength(2)
+  expect(run('export', '--all').memories).toHaveLength(1)
   run('archive', next.id)
   expect(run('list')).toEqual([])
 })
@@ -380,7 +385,9 @@ test('A11 nested repositories and submodules do not inherit parent access', () =
   const nested = join(cwd, 'nested')
   mkdirSync(nested)
   git(nested, 'init')
-  git(nested, 'commit', '--allow-empty', '-m', 'initial')
+  const tree = git(nested, 'write-tree').toString().trim()
+  const initial = git(nested, 'commit-tree', tree, '-m', 'initial').toString().trim()
+  git(nested, 'update-ref', 'HEAD', initial)
   git(cwd, 'submodule', 'add', nested, 'child')
   for (const dir of [nested, join(cwd, 'child')]) {
     expect(() => run('list', '--cwd', dir)).toThrow(/unlinked/)

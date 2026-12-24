@@ -13,6 +13,7 @@ import { resolveContext, snapshot, type ConfigSnapshot } from './config.js'
 import { identities, transaction, type DB } from './db.js'
 import { propose, summary } from './memory.js'
 import { redact } from './security/redact.js'
+import { loadMachine } from './machine.js'
 import { fault, hash, home, now, uuid } from './util.js'
 import {
   claim,
@@ -52,6 +53,7 @@ const envelopeSchema = z.strictObject({
   external_session_id: safeText,
   cwd: absolutePath,
   captured_project_id: z.uuidv7(),
+  captured_machine_id: safeText.optional(),
   transcript_path: absolutePath,
   ts: z.iso.datetime(),
 })
@@ -206,6 +208,7 @@ export class WorkerRunner {
   }
 
   ingest(file: string, cwd: string, source?: string, sessionId?: string): void {
+    const machine = loadMachine()
     const config = snapshot()
     const directory = realpathSync(resolve(cwd))
     const context = resolveContext(directory, config)
@@ -225,6 +228,7 @@ export class WorkerRunner {
       throw Error('invalid transcript identity or path')
     }
     this.archive({
+      machineId: machine.machine_id,
       projectId: context.project.id,
       cwd: directory,
       source: agent,
@@ -257,9 +261,11 @@ export class WorkerRunner {
           })
         } else {
           const envelope = parsed.data
+          if (envelope.captured_machine_id && envelope.captured_machine_id !== loadMachine().machine_id) return
           try {
             this.archive(
               {
+                machineId: envelope.captured_machine_id ?? loadMachine().machine_id,
                 projectId: envelope.captured_project_id,
                 cwd: envelope.cwd,
                 source: envelope.source,
@@ -324,6 +330,7 @@ export class WorkerRunner {
       authorize(request.cwd, request.projectId)
       if (envelopeId && alreadyProcessed(this.db, envelopeId)) return
       if (job && !currentJob(this.db, job)) return
+      if (request.machineId !== loadMachine().machine_id) return
       const path = transcriptPath(request.path, request.source, request.manual)
       const format = transcriptFormat(path)
       const prior = sourceRecord(this.db, request, path)
@@ -378,7 +385,7 @@ export class WorkerRunner {
   private drainJobs(): void {
     for (;;) {
       snapshot()
-      const job = claim(this.db, this.owner)
+      const job = claim(this.db, this.owner, loadMachine().machine_id)
       if (!job) return
       try {
         if (job.type === 'extract_session') this.extractSession(job)
@@ -404,8 +411,8 @@ export class WorkerRunner {
   private extractSession(job: Job): void {
     const { sessionId } = JSON.parse(job.payload) as { sessionId: string }
     const session = this.db
-      .prepare('SELECT * FROM sessions WHERE id = ?')
-      .get(sessionId) as unknown as Session | undefined
+      .prepare('SELECT * FROM sessions WHERE id = ? AND machine_id = ?')
+      .get(sessionId, job.machine_id) as unknown as Session | undefined
     if (session) authorize(session.cwd, session.project_id)
     const turns =
       session &&
@@ -413,9 +420,9 @@ export class WorkerRunner {
         .prepare(
           `SELECT t.id, t.turn_index, t.external_event_id,
       t.role, t.provenance, t.content, t.tool_summary FROM session_turns t JOIN sessions s ON s.id = t.session_id
-      WHERE s.id = ? AND s.session_revision = ? ORDER BY t.turn_index, t.rowid_id`,
+      WHERE s.id = ? AND s.machine_id = ? AND s.session_revision = ? ORDER BY t.turn_index, t.rowid_id`,
         )
-        .all(session.id, job.claimed_revision) as unknown as
+        .all(session.id, job.machine_id, job.claimed_revision) as unknown as
         StoredTurn[] | undefined)
     const outputs = turns?.length ? extract(turns) : undefined
     fault('worker-extract-before-complete')
@@ -426,8 +433,8 @@ export class WorkerRunner {
       if (config && snapshot().hash !== config.hash)
         throw Error('config changed during extraction')
       const latest = this.db
-        .prepare('SELECT session_revision FROM sessions WHERE id = ?')
-        .get(sessionId)
+        .prepare('SELECT session_revision FROM sessions WHERE id = ? AND machine_id = ?')
+        .get(sessionId, job.machine_id)
       if (
         session &&
         outputs &&

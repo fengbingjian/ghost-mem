@@ -1,18 +1,20 @@
 import { execFileSync } from 'node:child_process'
-import { realpathSync, readFileSync, statSync, existsSync } from 'node:fs'
+import { realpathSync, readFileSync, existsSync } from 'node:fs'
 import { isAbsolute, resolve, dirname, join } from 'node:path'
 import { parseDocument, isMap, isSeq, type Document } from 'yaml'
 import { z } from 'zod'
 import { home, hash, atomic, fault } from './util.js'
 
-const id = z.uuidv7(),
+export const coreApprovalModes = ['agent', 'all', 'preferences', 'none'] as const
+export const id = z.uuidv7(),
   name = z
     .string()
     .trim()
     .min(1)
     .max(120)
     .regex(/^[^\p{Cc}]+$/u)
-const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+export const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+const description = z.string().max(1000).default('')
 const binding = z
   .object({
     id,
@@ -25,32 +27,66 @@ const binding = z
     git_mode: z.enum(['full', 'projection-only', 'mcp-only']).default('full'),
   })
   .strict()
+export const projectionSchema = z.strictObject({
+  index_max_lines: z.int().min(40).max(500).default(200),
+  index_max_bytes: z.int().min(2048).max(32768).default(12288),
+  inline_doc_max_entries: z.int().min(0).max(20).default(3),
+  inline_doc_max_bytes: z.int().min(0).max(8192).default(3072),
+})
+
 const schema = z
   .object({
+    workspace: z.object({ id: slug.default('default'), name: name.default('default') }).strict().prefault({}),
     projects: z
       .array(
         z
           .object({
             id,
             name,
+            description,
             groups: z.array(id).default([]),
+            templates: z.array(id).default([]),
+            linked_projects: z.array(id).default([]),
             bindings: z.array(binding).default([]),
+            repo_identity: z.string().min(1).max(240).optional(),
+            auto_registered: z.boolean().optional(),
           })
           .strict(),
       )
       .default([]),
-    groups: z.array(z.object({ id, name, slug }).strict()).default([]),
+    groups: z.array(z.object({ id, name, slug, description, templates: z.array(id).default([]) }).strict()).default([]),
+    templates: z.array(z.object({ id, name, slug, description: z.string().max(400).default('') }).strict()).default([]),
     scopes: z
       .object({
+        templates: z.array(id).default([]),
         allow_global_read: z.boolean().default(true),
-        allow_mcp_direct_project_core: z.boolean().default(false),
+        core_approval: z.enum(coreApprovalModes).default('agent'),
+      })
+      .strict()
+      .prefault({}),
+    integration: z
+      .object({
+        instruction_mode: z.enum(['global', 'project']).default('global'),
+        auto_register: z.boolean().default(true),
+        auto_register_mode: z.enum(['full', 'mcp-only']).default('full'),
       })
       .strict()
       .prefault({}),
     hooks: z
-      .object({ enabled: z.boolean().default(true) })
+      .object({
+        enabled: z.boolean().default(true),
+        agents: z
+          .object({
+            'claude-code': z.boolean().default(true),
+            'gemini-cli': z.boolean().default(true),
+            'codex-cli': z.boolean().default(true),
+          })
+          .strict()
+          .prefault({}),
+      })
       .strict()
       .prefault({}),
+    projection: projectionSchema.prefault({}),
     daemon: z
       .object({ retention_days: z.int().positive().default(30) })
       .strict()
@@ -59,13 +95,21 @@ const schema = z
       .object({ enabled: z.boolean().default(true) })
       .strict()
       .prefault({}),
+    ui: z
+      .object({ auth: z.boolean().default(true) })
+      .strict()
+      .prefault({}),
   })
   .strict()
 export type Config = z.infer<typeof schema>
+export type IntegrationMode = Config['integration']['instruction_mode']
 export type Project = Config['projects'][number]
 export type Binding = Project['bindings'][number]
 export type Group = Config['groups'][number]
-export type ConfigSnapshot = { hash: string; mtimeMs: number; config: Config }
+export type Template = Config['templates'][number]
+export type HookAgent = keyof Config['hooks']['agents']
+export type ConfigSnapshot = { hash: string; config: Config }
+export const defaultConfig = () => schema.parse({})
 export const configPath = join(home, 'config.yaml')
 function canonical(path: string) {
   try {
@@ -81,12 +125,28 @@ function unique(values: string[]) {
 function validate(raw: unknown) {
   const c = schema.parse(raw)
   const bs = c.projects.flatMap((p) => p.bindings)
-  unique([...c.groups, ...c.projects, ...bs].map((x) => x.id))
+  unique([...c.groups, ...c.projects, ...c.templates, ...bs].map((x) => x.id))
   unique(bs.map((b) => canonical(b.path)))
   unique(c.groups.map((g) => g.slug))
   unique(c.groups.flatMap((g) => [g.name, g.id]))
   unique(c.projects.flatMap((p) => [p.name, p.id]))
+  unique(c.templates.map((t) => t.slug))
+  unique(c.templates.flatMap((t) => [t.name, t.id]))
+  const templateIds = new Set(c.templates.map((t) => t.id))
+  for (const scope of [c.scopes, ...c.groups, ...c.projects]) {
+    unique(scope.templates)
+    if (scope.templates.some((templateId) => !templateIds.has(templateId)))
+      throw Error('unknown template reference')
+  }
+  const projectIds = new Set(c.projects.map((p) => p.id))
   for (const p of c.projects) {
+    const links = new Set<string>()
+    for (const target of p.linked_projects) {
+      if (target === p.id) throw Error(`project ${p.name} cannot link to itself`)
+      if (!projectIds.has(target)) throw Error(`unknown linked project ${target} in ${p.name}`)
+      if (links.has(target)) throw Error(`duplicate linked project ${target} in ${p.name}`)
+      links.add(target)
+    }
     unique(p.groups)
     if (p.groups.some((i) => !c.groups.some((g) => g.id === i)))
       throw Error(`unknown group in ${p.name}`)
@@ -102,7 +162,6 @@ function load() {
       doc,
       snap: {
         hash: hash(raw),
-        mtimeMs: statSync(configPath).mtimeMs,
         config: validate(doc.toJS()),
       },
     }
@@ -136,8 +195,11 @@ function patch(doc: Document, path: (string | number)[], a: any, b: any) {
   doc.setIn(path, doc.createNode(b))
 }
 // Caller owns coordination.db. No config writer runs inside a memory transaction.
-export function editConfig<T>(fn: (config: Config) => T): T {
-  const { doc, snap } = load(),
+export function prepareConfigEdit<T>(fn: (config: Config) => T, expectedHash?: string) {
+  const { doc, snap } = load()
+  if (expectedHash !== undefined && expectedHash !== snap.hash)
+    throw Object.assign(Error('config conflict: stale expectedConfigHash'), { code: 'CONFLICT' })
+  const
     copy = structuredClone(snap.config),
     result = fn(copy)
   const next = validate(copy)
@@ -148,36 +210,112 @@ export function editConfig<T>(fn: (config: Config) => T): T {
     JSON.stringify(next)
   )
     throw Error('YAML patch verification failed')
+  return { snap, next, data, result }
+}
+
+export function editConfig<T>(fn: (config: Config) => T, beforePublish?: (result: T) => void, expectedHash?: string): T {
+  const { snap, data, result } = prepareConfigEdit(fn, expectedHash)
   atomic(configPath, data, 0o600, () => {
     fault('config-before-rename')
     if (hash(readFileSync(configPath)) !== snap.hash)
       throw Error('config conflict: edited externally')
+    beforePublish?.(result)
+    if (beforePublish && hash(readFileSync(configPath)) !== snap.hash)
+      throw Error('config conflict: edited externally')
   })
   return result
 }
-export const defaultConfig = () => schema.parse({})
+export function groupMembers(config: Config, groupId: string, currentProjectId?: string): Project[] {
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
+  return config.projects.filter((project) => project.groups.includes(groupId))
+    .sort((a, b) => Number(b.id === currentProjectId) - Number(a.id === currentProjectId)
+      || compare(a.name, b.name) || compare(a.id, b.id))
+}
+
+export function directLinkedProjects({ config }: ConfigSnapshot, project: Project): Project[] {
+  const links = new Set(config.projects.find(({ id }) => id === project.id)?.linked_projects)
+  return config.projects.filter(({ id }) => links.has(id)).sort((a, b) => a.id.localeCompare(b.id))
+}
+
+export function incomingLinkedProjects(config: Config, project: Project): Project[] {
+  return config.projects.filter(({ linked_projects }) => linked_projects.includes(project.id))
+    .sort((a, b) => a.id.localeCompare(b.id))
+}
+
+export function effectiveTemplateIds({ config }: ConfigSnapshot, project: Project): Set<string> {
+  return new Set([
+    ...project.templates,
+    ...config.groups.filter((group) => project.groups.includes(group.id)).flatMap((group) => group.templates),
+    ...(config.scopes.allow_global_read ? config.scopes.templates : []),
+  ])
+}
+export function validateRepoIdentity(value: string): boolean {
+  if (value.length > 240 || value !== value.toLowerCase() || /[\s\\@?#\p{Cc}]/u.test(value)) return false
+  const match = /^(?:[a-z\d](?:[a-z\d.-]*[a-z\d])?|\[[\da-f:.]+\])(?::([1-9]\d{0,4}))?\/(.+)$/.exec(value)
+  if (!match || (match[1] && Number(match[1]) > 65535) || (value.startsWith('[') && !URL.canParse(`ssh://${value}`))) return false
+  const path = match[2]
+  if (path.endsWith('.git')) return false
+  return path.split('/').every((segment) => {
+    if (!segment) return false
+    try {
+      const decoded = decodeURIComponent(segment)
+      return decoded !== '.' && decoded !== '..' && !/[\/\\?#@%\p{Cc}]/u.test(decoded)
+    } catch { return false }
+  })
+}
+
+export function normalizeGitRemote(raw: string): string | undefined {
+  const remote = raw.trim()
+  if (/[\s\\\p{Cc}]/u.test(remote)) return
+  try {
+    let url: URL
+    if (/^(?:https?|ssh|git):\/\/[^/]/i.test(remote)) {
+      url = new URL(remote)
+    } else {
+      if (remote.includes('://')) return
+      // SCP-style remotes have a host before the first path separator.
+      const scp = /^(?:([^/@:]+)@)?(\[[\da-f:.]+\]|[\w.-]+):([^/][^:]*|\/[^:]*)$/i.exec(remote)
+      if (!scp || (!scp[1] && !/[.\[]/.test(scp[2]) && scp[2] !== 'localhost')) return
+      url = new URL(`ssh://${scp[2]}/${scp[3].replace(/^\/+/, '')}`)
+    }
+    if (!/^(?:[a-z\d](?:[a-z\d.-]*[a-z\d])?|\[[\da-f:.]+\])$/i.test(url.hostname)) return
+    if (/%(?![\da-f]{2})/i.test(url.pathname)) return
+    const path = url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').replace(/\/+$/, '')
+    if (!path) return
+    const port = (url.protocol === 'ssh:' && url.port === '22') ||
+      (url.protocol === 'git:' && url.port === '9418') ? '' : url.port
+    const identity = `${url.hostname}${port ? `:${port}` : ''}/${path}`.toLowerCase()
+    return validateRepoIdentity(identity) ? identity : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function git(path: string, args: string[], deadline: number): string {
+  return execFileSync('git', ['-C', path, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+    timeout: Math.max(1, Math.min(deadline - Date.now(), 1500)),
+  })
+}
+
+export function gitRemoteIdentity(repoTop: string, deadline = Infinity): string | undefined {
+  if (Date.now() >= deadline) return
+  try {
+    return normalizeGitRemote(git(repoTop, ['remote', 'get-url', 'origin'], deadline))
+  } catch {
+    return undefined
+  }
+}
+
 export function gitInfo(path: string, deadline = Infinity) {
   if (Date.now() >= deadline) throw Error('Git context resolution timed out')
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')),
-  )
   try {
-    const [top, common] = execFileSync(
-      'git',
-      [
-        '-C',
-        path,
-        'rev-parse',
-        '--show-toplevel',
-        '--path-format=absolute',
-        '--git-common-dir',
-      ],
-      {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env,
-        timeout: Math.max(1, Math.min(deadline - Date.now(), 1500)),
-      },
+    const [top, common] = git(
+      path,
+      ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'],
+      deadline,
     )
       .trimEnd()
       .split('\n')

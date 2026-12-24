@@ -9,6 +9,7 @@ import {
   existsSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { coordinated, openDB, transaction, type DB } from './db.js'
 import { home, uuid, atomic, hash } from './util.js'
@@ -58,6 +59,17 @@ function pruneProcessed(db: DB, processed: string, cutoff: number) {
         .run(id, row.envelope_hash),
     )
   }
+}
+export function daemonStatusReadOnly() {
+  const path = join(home, 'coordination.db')
+  if (!existsSync(path)) return { running: false, stopping: false }
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(path, { readOnly: true })
+    db.exec('PRAGMA busy_timeout=100; PRAGMA query_only=ON;')
+    const row = db.prepare('SELECT * FROM daemon_leases WHERE id=1').get() as {lease_until:number;stop:number}|undefined
+    return { running: !!row && Number(row.lease_until) > Date.now(), stopping: !!row?.stop }
+  } catch { return { running: false, stopping: false } } finally { try { db?.close() } catch { /* ignore */ } }
 }
 export function daemonStatus(stop = false) {
   return coordinated((lock) => {

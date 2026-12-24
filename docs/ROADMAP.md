@@ -1,9 +1,19 @@
 # Roadmap
 
-## 0.1.x
+The [changelog](../CHANGELOG.md) lists the features planned for the initial release.
 
-Track client format changes with versioned fixtures. Priorities include live Claude and Gemini checks, Gemini JSONL investigation, handling commented client settings and measuring large-transcript replay costs. Codex native hooks remain experimental.
+## Client integration and performance
 
-## 0.2 and beyond
+- Verify Claude Code and Gemini CLI against live clients and investigate Gemini JSONL handling.
+- Track client format changes with fixtures and improve handling of commented settings.
+- Evaluate experimental Codex hooks and measure replay costs for large transcripts.
 
-Evaluate independent retention policies for session data, richer extraction behind explicit user consent, optional service management, local IPC and a review UI. These are proposals. The current daemon has no listening socket or web server. Human review, revocation and project isolation remain constraints for future features.
+## Future proposals
+
+- Offer remote LLM extraction with explicit user consent and configurable providers.
+- Add daemon service installers for macOS `launchd` and Linux `systemd`.
+- Support Windows and additional transcript formats.
+- Add file upload and ingestion to the dashboard and expand review workflows.
+- Provide independent retention policies for session data and support local IPC.
+
+Future features must preserve human review, revocation, machine isolation and project isolation.
