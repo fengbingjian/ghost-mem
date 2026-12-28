@@ -292,12 +292,12 @@ test('the Web UI API patches auto-registration settings without clobbering instr
     return response.json()
   }
   const previous = await read()
-  expect(previous.config.integration).toEqual({ instruction_mode: 'project', auto_register: true, auto_register_mode: 'full' })
+  expect(previous.config.integration).toEqual({ instruction_mode: 'project', instruction_language: 'en', auto_register: true, auto_register_mode: 'full' })
   const patch = { auto_register: false, auto_register_mode: 'mcp-only' }
   const response = await fetch(endpoint, {
     method: 'PATCH', headers: { Origin: url!, 'Content-Type': 'application/json' },
     body: JSON.stringify({ integration: patch, expectedConfigHash: previous.configHash }),
   })
   expect(response.status, await response.text()).toBe(200)
-  expect((await read()).config.integration).toEqual({ instruction_mode: 'project', ...patch })
+  expect((await read()).config.integration).toEqual({ instruction_mode: 'project', instruction_language: 'en', ...patch })
 })

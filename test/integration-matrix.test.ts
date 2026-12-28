@@ -103,6 +103,7 @@ function fixture() {
     'codex',
     'opencode',
     'pi',
+    'zcode',
     'agy',
     'cursor',
     'code',
@@ -124,6 +125,7 @@ function fixture() {
     CODEX_HOME: join(home, '.codex'),
     OPENCODE_CONFIG: join(home, '.config', 'opencode', 'opencode.json'),
     PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+    ZCODE_HOME: join(home, '.zcode'),
     GHOSTMEM_HOME: state,
     PATH: [bin, process.env.PATH ?? ''].join(process.platform === 'win32' ? ';' : ':'),
     NODE_ENV: 'test',
@@ -281,6 +283,7 @@ const clientIds = [
   'codex-cli',
   'opencode',
   'pi',
+  'zcode',
   'antigravity',
   'cursor',
   'vscode',
@@ -288,7 +291,7 @@ const clientIds = [
 ] as const
 type ClientId = (typeof clientIds)[number]
 
-type McpFormat = 'claude' | 'mcp-servers' | 'opencode' | 'vscode'
+type McpFormat = 'claude' | 'mcp-servers' | 'opencode' | 'vscode' | 'zcode'
 type ClientLayout = {
   name: string
   mcpPath: string
@@ -311,6 +314,7 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
   const codexDir = env.CODEX_HOME!
   const opencodeConfig = env.OPENCODE_CONFIG!
   const piDir = env.PI_CODING_AGENT_DIR!
+  const zcodeDir = env.ZCODE_HOME!
   const cursorDir = join(home, '.cursor')
   const vscodeDir = join(desktop, 'Code', 'User')
   const claudeDesktopDir = join(desktop, 'Claude')
@@ -359,6 +363,15 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       mcpFormat: 'mcp-servers',
       mcpKey: 'mcpServers',
       instructionPath: join(piDir, 'AGENTS.md'),
+      supportsHooks: false,
+    },
+    zcode: {
+      name: 'ZCode',
+      mcpPath: join(zcodeDir, 'cli', 'config.json'),
+      format: 'json',
+      mcpFormat: 'zcode',
+      mcpKey: 'mcp',
+      instructionPath: join(zcodeDir, 'AGENTS.md'),
       supportsHooks: false,
     },
     antigravity: {
@@ -411,7 +424,7 @@ function expectedMcpEntry(format: McpFormat, command = process.execPath) {
       environment: env,
     }
   return {
-    ...(format === 'claude' || format === 'vscode' ? { type: 'stdio' } : {}),
+    ...(format === 'claude' || format === 'vscode' || format === 'zcode' ? { type: 'stdio' } : {}),
     command,
     args,
     env,
@@ -419,7 +432,7 @@ function expectedMcpEntry(format: McpFormat, command = process.execPath) {
 }
 
 test(
-  'Matrix 1: global mode installs, reports, and uninstalls all 9 clients while preserving user data',
+  'Matrix 1: global mode installs, reports, and uninstalls all 10 clients while preserving user data',
   async () => {
     const f = fixture()
     const layouts = clientLayouts(f.env, f.home)
@@ -441,6 +454,7 @@ test(
       'codex-cli': { config: true, hooks: true, instruction: true },
       opencode: { config: false, hooks: false, instruction: false },
       pi: { config: true, hooks: false, instruction: false },
+      zcode: { config: true, hooks: false, instruction: true },
       antigravity: { config: true, hooks: false, instruction: true },
       cursor: { config: true, hooks: false, instruction: false },
       vscode: { config: true, hooks: false, instruction: true },
@@ -480,11 +494,18 @@ test(
             id === 'opencode'
               ? { type: 'local', command: ['echo', 'existing'], enabled: true }
               : { command: 'echo', args: ['existing'] }
-          const doc: Json = {
-            customKey: `${id}-keep`,
-            theme: 'user-theme',
-            [key]: { existing },
-          }
+          const doc: Json =
+            id === 'zcode'
+              ? {
+                  customKey: `${id}-keep`,
+                  theme: 'user-theme',
+                  mcp: { servers: { existing } },
+                }
+              : {
+                  customKey: `${id}-keep`,
+                  theme: 'user-theme',
+                  [key]: { existing },
+                }
           if (seed.hooks && layout.hooksPath === layout.mcpPath) {
             doc.hooks = {
               SessionStart: [
@@ -552,15 +573,16 @@ test(
         )
       } else {
         const doc = JSON.parse(text(layout.mcpPath))
-        expect(doc[layout.mcpKey!].ghostmem).toEqual(
+        const servers = id === 'zcode' ? doc.mcp.servers : doc[layout.mcpKey!]
+        expect(servers.ghostmem).toEqual(
           expectedMcpEntry(layout.mcpFormat!),
         )
         if (seed.config) {
           expect(doc.customKey).toBe(`${id}-keep`)
           expect(doc.theme).toBe('user-theme')
-          expect(doc[layout.mcpKey!].existing).toEqual(
-            originalConfigObj[layout.mcpKey!].existing,
-          )
+          const originalServers =
+            id === 'zcode' ? originalConfigObj.mcp.servers : originalConfigObj[layout.mcpKey!]
+          expect(servers.existing).toEqual(originalServers.existing)
         }
       }
 
@@ -608,7 +630,7 @@ test(
         const content = bytes.toString('utf8')
         expect(content).toContain(marker)
         expect(content).toContain('.memory/index.md')
-        expect(content).toContain('Read any documents it lists as needed.')
+        expect(content).toContain('and read or search the files it references')
         expect(content).not.toMatch(/(?:overview|architecture|conventions|operations|contracts|pitfalls|preferences)\.md/)
         expect(content).toContain('memory_update')
         if (originalInstructionBytes)
@@ -647,14 +669,15 @@ test(
           expect(readFileSync(layout.mcpPath).equals(originalConfigBytes)).toBe(true)
       } else {
         const doc = JSON.parse(text(layout.mcpPath))
-        expect(doc[layout.mcpKey!]?.ghostmem).toBeUndefined()
+        const servers = id === 'zcode' ? doc.mcp?.servers : doc[layout.mcpKey!]
+        expect(servers?.ghostmem).toBeUndefined()
         expect(text(layout.mcpPath)).not.toContain('GHOSTMEM_INIT_OWNER')
         if (seed.config) {
           expect(doc.customKey).toBe(`${id}-keep`)
           expect(doc.theme).toBe('user-theme')
-          expect(doc[layout.mcpKey!].existing).toEqual(
-            originalConfigObj[layout.mcpKey!].existing,
-          )
+          const originalServers =
+            id === 'zcode' ? originalConfigObj.mcp.servers : originalConfigObj[layout.mcpKey!]
+          expect(servers.existing).toEqual(originalServers.existing)
           if (layout.hooksPath !== layout.mcpPath)
             expect(readFileSync(layout.mcpPath).equals(originalConfigBytes!)).toBe(true)
         }

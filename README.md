@@ -18,7 +18,7 @@ Git-zero-intrusion, cross-project layered memory for coding agents. GhostMem sto
 - **Project + Group Scopes**: Keep project memory isolated while sharing cross-repo contracts, glossaries, and pitfalls via Groups. Nested Git repositories and submodules stay isolated by default; worktrees are handled natively.
 - **Git Zero-Intrusion**: Uses repo-local `.git/info/exclude` (root-anchored, worktree-safe) and optional `.ignore` / `.rgignore` so `git status` stays clean and pre-existing user files are never overwritten or hidden.
 - **Shared Public Templates**: Reusable L1 memory packs referenced live by global, group, or project scopes (`ghostmem template ...`, `ghostmem add --template`). Four built-in Chinese presets (frontend, backend, API design, engineering basics) embed in the referencing scope’s category and topic documents. Edits update projections, injection and MCP.
-- **MCP + 9 Agent Clients**. GhostMem provides six stdio MCP tools, workspace isolation through `AccessBoundary`, lightweight capture hooks, and fenced `SessionStart` injection. Supported clients are Claude Code, Gemini CLI, Codex CLI, OpenCode, Pi, Antigravity, Cursor, VS Code, and Claude Desktop.
+- **MCP + 10 Agent Clients**. GhostMem provides six stdio MCP tools, workspace isolation through `AccessBoundary`, lightweight capture hooks, and fenced `SessionStart` injection. Supported clients are Claude Code, Gemini CLI, Codex CLI, OpenCode, Pi, ZCode, Antigravity, Cursor, VS Code, and Claude Desktop.
 - **Zero-Daemon Resilient**: Optional lightweight background daemon (`ghostmem daemon`), while CLI, MCP, hooks, and manual `ghostmem flush` work completely without the daemon.
 - **Portable + Machine-Local Memory**: Every memory combines a scope with an orthogonal `portable` or `machine` locality; a hardened standalone local dashboard (`ghostmem ui`) groups navigation into Overview, Memory Center (Memories, Search Test, Review, Public Templates, Sessions), Workspace (Projects, Groups), and System (Agent Access, Settings).
 
@@ -84,11 +84,42 @@ Registration uses the MCP connection’s launch directory, explicit `--cwd` / `G
 - **`projection-only`**: Projects `.memory/` and updates local `info/exclude`, skipping the search override file.
 - **`mcp-only`**: Writes zero files into the repository; memories work through MCP and hooks only.
 
-GhostMem keeps one to six visible core memories in a compact `.memory/index.md` when there are no topics, groups, links or current-machine entries. The compact layout must fit both the configured index limits and 120 lines / 4000 UTF-8 bytes. Empty projects start with a knowledge map.
+### Index Model & Projection Structure
 
-For other projects, the knowledge map embeds complete short documents in priority order starting with project preferences, other project documents, groups and one-way links. Linked sources take turns. An embedded document has a single location, `index.md`. Search, previews and draft destinations use that same layout. Local memory and group membership files stay separate. The map lists external documents, identifies omitted paths and reserves the core summary for entries outside the index.
+GhostMem's index has one entry point per project, `.memory/index.md`, backed by per-scope documents under `.memory/`. SQLite stays the source of truth; projected files are read-only and accompanied by `.memory/.manifest.json` (`version: 1`, `binding_id`, and file hashes) for ownership checks and reconciliation.
 
-Use System Settings or `ghostmem config set projection.inline_doc_max_entries 3` to adjust the local policy. The four integer settings under `projection` are `index_max_lines` (40–500, default 200), `index_max_bytes` (2048–32768, default 12288), `inline_doc_max_entries` (0–20, default 3) and `inline_doc_max_bytes` (0–8192, default 3072). Setting either inline limit to zero disables selective inlining while preserving compact projects. Workspace bundles preserve the receiving machine's policy. Hook injection uses portable hints and the index entry point, with an independent limit of 120 lines and 5700 bytes including the safety wrapper.
+```text
+.memory/
+├── index.md                         # L0: compact list, hybrid knowledge map, or map only
+├── project/
+│   ├── preferences.md               # one file per category
+│   ├── overview.md | architecture.md | conventions.md | operations.md | contracts.md | pitfalls.md
+│   └── topics/<topic-slug>.md       # domain topic documents
+├── groups/<group-slug>/
+│   ├── members.md                   # group members, responsibilities, repo identities, local bindings
+│   ├── <category>.md
+│   └── topics/<topic-slug>.md
+├── links/<name>-<hash>/             # one-way read-only linked source
+│   ├── <category>.md
+│   └── topics/<topic-slug>.md
+├── local/
+│   ├── project.md                   # current-machine project memories (plus allowed global machine entries)
+│   ├── groups/<group-slug>.md
+│   └── links/<name>-<hash>.md
+└── .manifest.json
+```
+
+Only non-empty documents are written; `members.md` is generated for every attached group. Topic and linked-directory slugs are lowercase ASCII; non-ASCII, colliding, or reserved topic names fall back to `topic-<hash>`, and linked directories use the normalized project name plus a hash prefix. Machine-local rows never merge into portable documents. Linked directories carry only one hop of the source project's own active portable core memories—no groups, templates, sessions, or transitive links.
+
+**Routing.** Each active core memory has one scope and one locality. Own-project entries route to `project/`, group-scope entries to `groups/<slug>/`; portable entries without a topic go to `<scope>/<category>.md`, and those with one go to `<scope>/topics/<slug>.md`. Machine-local entries aggregate into the single `local/` file for their scope and are grouped by category or topic inside that file. Referenced public templates embed into the referencing scope's documents (group references take precedence over project references; global templates apply only when `scopes.allow_global_read` is enabled). Global portable core entries append after project entries in the same category/topic document, and current-machine global entries go to `local/project.md`. Linked entries carry read-only markers and source metadata.
+
+**Index modes.** Projection selects one of three layouts for `index.md`:
+
+- **compact** — 1–6 visible core memories with no topics, groups, links, or current-machine entries. Every entry renders directly in `index.md` with no companion documents. The result must fit both the configured index budget and 120 lines / 4000 UTF-8 bytes; otherwise GhostMem falls back to a knowledge map. Empty projects start with a knowledge map.
+- **hybrid** — `index.md` is a knowledge map plus embedded full copies of selected short documents. A document is eligible when it is not machine-local or `members.md`, has at most `inline_doc_max_entries` entries (default 3), and renders within `inline_doc_max_bytes` (default 3072 B). Candidates are considered in own-project → group → linked batches, shortest first with `project/preferences.md` first; linked sources take turns. A selected document is embedded whole at the end of `index.md` under a source heading, and its entries have a single canonical path, `index.md` (search, previews, and draft destinations all use it). Unselected documents remain listed in the map navigation.
+- **split** — no document fits, or selective inlining is disabled (`inline_doc_max_entries: 0` or `inline_doc_max_bytes: 0`); `index.md` is a map and navigation entry point for external documents only.
+
+Map content is emitted in this order: document navigation (``- `path` — title · count``, with width-fitted title hints and omission notices), `## 分组成员关系` for attached groups, `## 核心摘要` (up to 3 non-inlined portable non-template entries, preferences first across project → allowed global → group), `## 引用项目（单向只读）` with round-robin linked document rows, then `## <source> · 已内联全文` blocks in hybrid mode. Every line and byte is budgeted against `projection.index_max_lines` (40–500, default 200) and `projection.index_max_bytes` (2048–32768, default 12288). Workspace bundles preserve the receiving machine's policy. Hook injection does not read disk projections: `ghostmem inject` renders a live lightweight view capped at 120 lines / 5700 bytes including the safety wrapper, containing the project name, a pointer to `.memory/index.md`, up to 3 portable core summary entries, linked-project counts, category totals per project/group, and document title hints; in `mcp-only` mode it prints an MCP notice instead.
 
 Tracked paths, pre-existing unknown files, symlinks, and conflicts in sibling worktrees never get clobbered—they force a safer mode or block publication. Check `stderr` and `ghostmem status`. Never edit projected Markdown directly; modified files are preserved and block reconciliation until moved aside before running `ghostmem sync`.
 
@@ -156,10 +187,10 @@ Built-in Chinese presets (`ghostmem template presets` / `template install <slug|
 
 Open **系统 > Agent 接入** in `ghostmem ui`.
 
-1. **Choose one instruction mode.** `global` (recommended and default) adds a short guide to each connected Agent’s global instruction file, leaving project files untouched. `project` maintains a marked block in the root `AGENTS.md` of every linked project with projection enabled. It includes up to six portable core preferences in project, allowed global, then group order. GhostMem rewrites the block only when its bytes change and adds new `AGENTS.md` files to Git’s local exclude list when safe across worktrees. Both modes guide agents to read `.memory/index.md` before work, follow any document references as needed, and use the MCP tools for recall and writes.
+1. **Choose one instruction mode.** `global` (recommended and default) adds a short guide to each connected Agent’s global instruction file, leaving project files untouched. `project` maintains a marked block in the root `AGENTS.md` of every linked project with projection enabled. It includes up to six portable core preferences in project, allowed global, then group order. GhostMem rewrites the block only when its bytes change and adds new `AGENTS.md` files to Git’s local exclude list when safe across worktrees. Both modes use the same bilingual source: agents read `.memory/` as local files first (starting at `.memory/index.md`), use GhostMem MCP for episodic/history/unprojected recall and for all saves and revisions, and never create, edit, move or delete `.memory/` files directly. Archival and deletion remain explicit user actions in the CLI or Web dashboard.
 2. **Turn on access for the Agents you use.** GhostMem configures MCP, supported Hooks, and the selected instructions. Cursor and Claude Desktop receive the built-in MCP guidance in global mode. Turning access off removes GhostMem’s entries. Gemini CLI and Antigravity keep their shared instruction block while either remains connected.
 
-The CLI uses the same `integration.instruction_mode` setting. Omit `--agents` to select Claude Code, Gemini CLI, and Codex CLI, or use `all` for all nine. Setup accepts strict JSON and uses absolute paths for Hooks. Use `ghostmem init --instructions global` or `ghostmem init --instructions project` to select the instruction mode during setup.
+The CLI uses the same `integration.instruction_mode` setting. Omit `--agents` to select Claude Code, Gemini CLI, and Codex CLI, or use `all` for all ten. Setup accepts strict JSON and uses absolute paths for Hooks. Use `ghostmem init --instructions global` or `ghostmem init --instructions project` to select the instruction mode during setup.
 
 ```sh
 ghostmem config get integration.instruction_mode
@@ -180,6 +211,7 @@ Setup, removal, and instruction changes save the affected files under `~/.ghostm
 | **Codex CLI** | MCP TOML configuration and native capture Hooks (experimental), plus manual `ghostmem ingest` |
 | **OpenCode** | MCP entry written to `opencode.json` (`mcp.<name>` local command format); global instructions at `~/.config/opencode/AGENTS.md` (verified against local `opencode v2.6.0`) |
 | **Pi** | MCP entry written to `~/.pi/agent/mcp.json` (`mcpServers.<name>`); global instructions at `~/.pi/agent/AGENTS.md` (respects `PI_CODING_AGENT_DIR`) |
+| **ZCode** | MCP entry written to `~/.zcode/cli/config.json` (`mcp.servers.<name>` `stdio` format); global instructions at `~/.zcode/AGENTS.md` (respects `ZCODE_HOME`) |
 | **Antigravity (`agy`)** | MCP configuration at `~/.gemini/config/mcp_config.json` |
 | **Cursor** | MCP configuration at `~/.cursor/mcp.json` |
 | **VS Code** | MCP configuration at VS Code User `mcp.json` (`servers.<name>` format) |
@@ -244,7 +276,9 @@ In every mode, `needs_review: true`, `user_confirmed: false`, or `confidence < 0
 
 `~/.ghostmem/config.yaml` is the single source of truth for active projects, directory bindings, group memberships, and policies. Manage it directly or via `ghostmem config show`, `validate`, `get <key>`, and `set <key> <value>`. Manual edits take effect immediately for new MCP/CLI/hook requests; when the daemon is stopped, run `ghostmem sync` to reconcile physical `.memory/` files. `ghostmem inject` always queries live state rather than trusting stale files on disk.
 
-Use `ghostmem --version` to check the product version. SQLite requires `user_version = 1` and `renderer_version = 1`. The CLI and MCP reject databases with mismatched versions. `ghostmem inject` silently skips them.
+Use `ghostmem --version` to check the product version. SQLite requires `user_version = 1`, `renderer_version = 1`, and all required schema-1 tables. The CLI and MCP reject databases with mismatched versions or missing tables; `ghostmem inject` silently skips them.
+
+`background_agent` validates provider selection (`auto`, `pi`, `claude`, `codex`, `opencode`, `gemini`), optional model syntax and a 30–3600 second timeout. `imports.default_directory` accepts an empty value or an existing canonical directory that is neither `/` nor `GHOSTMEM_HOME`. `maintenance` validates interval, scope mode and existing unique project/group IDs; update its coupled fields atomically with `ghostmem config set maintenance '<JSON object>'`. All three sections are readable with `ghostmem config get <key>` and validated through the same shared API as the Web UI.
 
 - `ghostmem doctor --rebuild` rebuilds both FTS5 indexes and verifies SQLite integrity.
 - `ghostmem backup [directory]` creates a full same-machine backup with an online `memory.db` snapshot, `config.yaml`, `machine.json` and `manifest.json` (`version: 1`). Keep it private. Pending inbox events stay outside the backup.
@@ -310,18 +344,21 @@ ghostmem ui stop
 
 `ui start` runs in the background and returns JSON. Repeated starts return the existing status with `alreadyRunning: true`. For a fresh authenticated start, use the one-time `launch` URL in the response. `ui status` lists the URLs and log path without credentials. `ui restart` keeps the active host, bound port, authentication setting, and allowed roots unless you pass overrides. Use `--port 0` to request a new ephemeral port or `--auth` / `--no-auth` to change the authentication setting. `ui start --foreground` keeps the managed process attached. The bare `ghostmem ui` command still runs independently in the foreground.
 
-The sidebar follows the product menu: **Overview** directly at the top, then **记忆中心 (Memory Center)** with **记忆库 (Memories)**, **搜索测试 (Memory Search Test)**, **待审核 (Review)**, **公共模板 (Public Templates)**, and **对话归档 (Sessions)**; **工作区 (Workspace)** with **项目目录 (Projects)** and **项目分组 (Groups)**; and **系统 (System)** with **Agent 接入 (Agent Access)** and **系统设置 (Settings)**. Breadcrumbs use the same group > item names.
+The sidebar follows the product menu: **Overview** directly at the top, then **记忆中心 (Memory Center)** with **记忆库 (Memories)**, **搜索测试 (Memory Search Test)**, **待审核 (Review)**, **记忆整理 (Maintenance)**, **批量导入 (Bulk Import)**, **公共模板 (Public Templates)**, and **对话归档 (Sessions)**; **工作区 (Workspace)** with **项目目录 (Projects)** and **项目分组 (Groups)**; and **系统 (System)** with **Agent 接入 (Agent Access)** and **系统设置 (Settings)**. Breadcrumbs use the same group > item names.
 
 1. **概览 / Overview**: daemon state, inbox depth, project/group counts, pending candidates, visible memories, jobs, and projection status.
 2. **记忆中心 > 记忆库 / Memories**: a top-level origin segmented control switches between **全部 (All)**, **手动设置 (Manual — user-authored)**, and **程序添加 (Automatic — Agent MCP writes plus automatic extraction, project/group scopes only)**. Scope filters cover All / Global / Group / Project (public templates live in **公共模板** and can be referenced from **记忆库**), alongside category, topic, project, tier, locality, status, and full-text search. Rows and the detail drawer metadata show source badges (`manual` → 手动, `mcp` → MCP 写入, `heuristic` → 自动提取, `import` → 导入); `GET /api/memories?origin=manual|auto` backs the filter and rejects unknown values with `400`.
 3. **记忆中心 > 搜索测试 / Memory Search Test**. Run a read-only `memory_search` from a selected project’s MCP perspective or the workspace admin view. Filter layers, scopes, category, and topic, choose full text or compact output, and inspect FTS terms, duration, projection paths, and raw results. Transcript search is available from a project perspective.
 4. **记忆中心 > 待审核 / Review**: review candidates, approve/reject them, choose `portable`/`machine` locality, target scope, category, and topic for new proposals, and keep the sidebar pending-count badge current.
-5. **记忆中心 > 公共模板 / Public Templates**: install the four built-in presets, create/edit/delete templates, manage global/group/project references, and maintain template L1 memories.
-6. **记忆中心 > 对话归档 / Sessions (L3)**: inspect current-machine sessions, denoised turns, and their summary; other machines' sessions and evidence are never returned.
-7. **工作区 > 项目目录 / Projects**: link/unlink directories within allowed roots, inspect bindings and projections, and browse the aggregated `.memory/` file tree with rendered/raw Markdown preview. Projection previews use `GET /api/projection-preview`.
-8. **工作区 > 项目分组 / Groups**: create/rename/delete groups, manage member projects and template references, and preview aggregated group memory documents in a file tree.
-9. **系统 > Agent 接入 / Agent Access**. Choose the instruction mode, connect any of the nine clients, preview configuration, control Hooks, and restore backups.
-10. **系统 > 系统设置 / Settings**. Edit policies and the machine label, download the workspace bundle, preview and confirm imports, or create a full backup. `GET /api/export?scope=workspace` downloads `ghostmem-workspace-v1.json`.
+5. **记忆中心 > 批量导入 / Bulk Import**. Choose a target and scan the default directory, another allowed directory or a managed folder. Drag files into the folder, upload documents or paste text. Check the coverage report and similar memories, edit drafts and confirm a batch to refresh projections. Scans send redacted excerpts to the selected model. Directory scans exclude GhostMem state, including other sessions' uploads. Managed folders expire after seven days. If a model call is interrupted during import or maintenance, the coverage report identifies the batch. Start a new scan to retry.
+
+**记忆中心 > 记忆整理 / Maintenance**. Run a review immediately or enable a daemon schedule for all scopes or selected projects and groups. Exact duplicates are detected locally. Semantic review sends redacted excerpts from visible memories to the selected background agent. Compare conflicts side by side and explicitly keep one entry, merge or ignore. Unresolved conflicts stay in review across scans. Batch approval requires a classification change with no competing pending proposal for its target in any run awaiting review. Archiving preserves history. Accepted changes refresh projections.
+6. **记忆中心 > 公共模板 / Public Templates**: install the four built-in presets, create/edit/delete templates, manage global/group/project references, and maintain template L1 memories.
+7. **记忆中心 > 对话归档 / Sessions (L3)**: inspect current-machine sessions, denoised turns, and their summary; other machines' sessions and evidence are never returned.
+8. **工作区 > 项目目录 / Projects**: link/unlink directories within allowed roots (defaults to the user's home directory when `--allow-root` is omitted, while blocking GhostMem's own state directory), inspect bindings and projections, and browse the aggregated `.memory/` file tree with rendered/raw Markdown preview. Projection previews use `GET /api/projection-preview`.
+9. **工作区 > 项目分组 / Groups**: create/rename/delete groups, manage member projects and template references, and preview aggregated group memory documents in a file tree.
+10. **系统 > Agent 接入 / Agent Access**. Choose the instruction mode, connect any of the ten clients, preview configuration, control Hooks, and restore backups.
+11. **系统 > 系统设置 / Settings**. Select a background CLI, model, timeout and default import directory. Edit policies and the machine label, download the workspace bundle, preview and confirm imports, or create a full backup. `GET /api/export?scope=workspace` downloads `ghostmem-workspace-v1.json`.
 
 **Security boundary**:
 

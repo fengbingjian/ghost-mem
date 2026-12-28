@@ -46,12 +46,13 @@ function hasPendingImport(): boolean {
     return pendingImport(db) !== undefined
   } finally { db.close() }
 }
+const requiredTables = ['automation_runs', 'import_sessions', 'import_proposals', 'maintenance_proposals', 'automation_schedule', 'maintenance_cursors']
 function emptyDatabase(db: DB) {
   return !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' LIMIT 1").get()
 }
 
 export function checkVersions(db: DB) {
-  if (version(db) !== schemaVersion) throw Error('unsupported memory schema')
+  if (version(db) !== schemaVersion || requiredTables.some((table) => !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))) throw Error('unsupported memory schema')
   const value = db.prepare("SELECT value FROM meta WHERE key='renderer_version'").get()?.value
   if (value !== String(rendererVersion)) throw Error('Unsupported renderer version')
 }

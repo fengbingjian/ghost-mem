@@ -4,7 +4,7 @@ const navigation = [
   [null, [['overview', '概览', 'overview']]],
   ['记忆中心', [
     ['memories', '记忆库', 'memory'], ['search-test', '搜索测试', 'search'], ['review', '待审核', 'review'],
-    ['templates', '公共模板', 'template'], ['sessions', '对话归档', 'chat'],
+    ['maintenance', '记忆整理', 'refresh'], ['imports', '批量导入', 'folder'], ['templates', '公共模板', 'template'], ['sessions', '对话归档', 'chat'],
   ]],
   ['工作区', [['projects', '项目目录', 'folder'], ['groups', '项目分组', 'group']]],
   ['系统', [['agents', 'Agent 接入', 'terminal'], ['settings', '系统设置', 'settings']]],
@@ -51,6 +51,7 @@ const glyphs = {
   shield: 'M12 3 4 6v6c0 4 3 7 8 9 5-2 8-5 8-9V6l-8-3Zm-3 9 2 2 4-4',
   check: 'm5 12 4 4L19 6',
   download: 'M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4',
+  upload: 'M12 15V3m-4 4 4-4 4 4M4 16v4h16v-4',
   filter: 'M4 6h16M7 12h10m-7 6h4',
   diagonal: 'M7 17 17 7M7 7h10v10',
   code: 'm8 6-6 6 6 6m8-12 6 6-6 6m-3-15-2 18',
@@ -308,7 +309,11 @@ async function bootstrap() {
   } catch (error) { showReauth(); toast(error.message) }
 }
 function renderNav() {
-  const makeItem = ([id, , name]) => button('', () => go(id), '', name, {
+  const makeItem = ([id, , name]) => button('', () => {
+    if (id === 'maintenance') state.maintenanceProjectId = ''
+    if (id === 'imports') state.importPreset = null
+    go(id)
+  }, '', name, {
     class: state.route.view === id ? 'active' : '', 'aria-current': state.route.view === id ? 'page' : undefined, 'data-view': id,
   })
   $('nav').replaceChildren(...navigation.map(([section, items]) => h('div', { class: 'nav-section' },
@@ -440,7 +445,10 @@ async function runAction(event, task, onDone, onError = (error) => toast(respons
   const trigger = event.currentTarget
   if (trigger.disabled) return
   trigger.disabled = true
-  try { onDone?.(await task()) } catch (error) { onError(error) } finally { trigger.disabled = false }
+  try {
+    const result = await task()
+    onDone?.(result)
+  } catch (error) { onError(error) } finally { trigger.disabled = false }
 }
 
 function directory(data) {
@@ -866,7 +874,18 @@ async function projectDetail(route, dirs, byId, roots) {
         : empty('link', '没有绑定目录', '链接该项目的工作目录或工作树以启用投影。'))
   }
   return resultPage([
-    pageHead(project.name, '', [button('编辑项目', () => projectForm(route, dirs, project), '', 'edit')], ['返回项目目录', () => go('projects')]),
+    pageHead(project.name, '', [
+      button('刷新', () => refresh(route), 'ghost', 'refresh'),
+      button('批量导入', () => {
+        state.importPreset = { scope_type: 'project', scope_id: project.id, directory: project.bindings[0]?.path || '' }
+        go('imports')
+      }, '', 'upload'),
+      button('项目整理', () => {
+        state.maintenanceProjectId = project.id
+        go('maintenance')
+      }, '', 'sparkle'),
+      button('编辑项目', () => projectForm(route, dirs, project), '', 'edit'),
+    ], ['返回项目目录', () => go('projects')]),
     project.description.trim() && h('p', { class: 'detail-description relationship-description muted', text: project.description.trim() }),
     (project.auto_registered || project.repo_identity || project.groups.length > 0) && h('div', { class: 'project-metadata' },
       project.auto_registered && badge('自动识别'),
@@ -2228,8 +2247,8 @@ function clientRollbackDialog(title, backups, done) {
 }
 async function agentsPage(route) {
   const [clients, configured] = await Promise.all([api('/api/clients'), api('/api/config')])
-  const { agents, backups, projectAgentsMd, instructionSnippet, instructionMode, projectInstructionPreview } = clients
-  const symbols = { 'claude-code': 'sparkle', 'gemini-cli': 'bolt', 'codex-cli': 'terminal', opencode: 'code', pi: 'bot',
+  const { agents, backups, projectAgentsMd, instructionSnippet, instructionMode, instructionLanguage = 'en', projectInstructionPreview } = clients
+  const symbols = { 'claude-code': 'sparkle', 'gemini-cli': 'bolt', 'codex-cli': 'terminal', opencode: 'code', pi: 'bot', zcode: 'code',
     antigravity: 'diagonal', cursor: 'code', vscode: 'code', 'claude-desktop': 'machine' }
   const projectMode = instructionMode === 'project'
   const eligibleProjects = projectAgentsMd.filter(({ gitMode }) => gitMode !== 'mcp-only')
@@ -2372,12 +2391,31 @@ async function agentsPage(route) {
         : h('span', { class: 'agent-protocol', text: agent.supportsHooks ? 'MCP + Hook' : 'MCP' }),
       h('div', { class: 'agent-actions' }, rollback, preview)))
   }
+  const languageSelect = select([
+    ['en', '指令语言：English（默认）'],
+    ['zh', '指令语言：中文'],
+  ], instructionLanguage, { 'aria-label': '指令语言' })
+  languageSelect.addEventListener('change', async () => {
+    const nextLang = languageSelect.value
+    languageSelect.disabled = true
+    message.hidden = true
+    try {
+      const result = await write('/api/clients/language', 'POST', { language: nextLang, expectedConfigHash: hash })
+      hash = result.configHash
+      feedback(`指令语言已切换为${nextLang === 'zh' ? '中文' : 'English'}`).done(result)
+    } catch (error) {
+      languageSelect.value = instructionLanguage
+      message.replaceChildren(...errorWithReload(error, reloadOnConflict(route)).filter(Boolean))
+      message.hidden = false
+    } finally { languageSelect.disabled = false }
+  })
   const cards = agents.map(card)
   syncHookVisuals()
   return resultPage([pageHead('Agent 接入', null, [button('重新检测', reload, '', 'refresh')]),
     h('div', { class: 'section-stack agent-access' }, message,
       h('section', { class: 'agent-section' }, h('div', { class: 'agent-section-head' },
         h('h2', { id: 'instruction-mode-heading' }, h('span', { class: 'section-index', text: '01' }), '选择告知方式'), actions(
+          languageSelect,
           button('预览说明', () => instructionPreviewDialog(instructionSnippet, projectInstructionPreview), '', 'file'),
           modeBackups.length > 0 && button('回滚记录', () => clientRollbackDialog('切换记录回滚', modeBackups, rolledBack), '', 'backup'))),
       h('div', { class: 'instruction-mode-grid', role: 'radiogroup', 'aria-labelledby': 'instruction-mode-heading' }, modeCards)),
@@ -2509,9 +2547,624 @@ function workspaceImport(configHash, route) {
   modal.setActions(button('取消', modal.close), previewButton, applyButton)
   updateButtons()
 }
+const importStatuses = { draft: '草稿', queued: '排队中', scanning: '扫描中', review: '待审阅', done: '已入库', canceled: '已取消', failed: '失败', expired: '已过期' }
+const importStatusTone = { draft: '', queued: 'accent', scanning: 'accent', review: 'warn', done: 'ok', canceled: '', failed: 'error', expired: '' }
+function formatBytes(bytes) {
+  if (!bytes) return '0 B'
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1).replace(/\.0$/, '') + ' KB'
+  return (bytes / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, '') + ' MB'
+}
+function agentLabel(agent) {
+  if (agent.selection === 'auto') return agent.current ? agent.current + ' · 自动' : '无可用 CLI'
+  return agent.selection + (agent.current ? '' : ' · 不可用')
+}
+function agentTooltip(agent) {
+  return agent.providers.map(item => item.provider + '：' + (item.available ? '可用' + (item.version ? ' (' + item.version + ')' : '')
+    : item.reason === 'agent_unavailable' ? '未安装' : '预检失败')).join('\n')
+}
+function agentChecks(agent) {
+  return actions(...agent.providers.map(item => badge(item.provider + ' · ' + (item.available ? '可用' : item.reason === 'agent_unavailable' ? '未安装' : '预检失败'), item.available ? 'ok' : '')))
+}
+async function importDigest(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+async function uploadDocuments(files, options, post) {
+  for (const file of files) {
+    if (!file.size || file.size > options.maxFile) throw Error('文件大小须在 1 字节至 5 MiB 之间。')
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const { fileId } = await post('files', { name: file.name, size: file.size, sha256: await importDigest(bytes) })
+    for (let offset = 0; offset < bytes.length; offset += options.maxChunk) {
+      const chunk = bytes.subarray(offset, offset + options.maxChunk)
+      const data = chunk.toBase64 ? chunk.toBase64() : btoa(Array.from(chunk, byte => String.fromCharCode(byte)).join(''))
+      await post('chunks', { fileId, offset, data, sha256: await importDigest(chunk) })
+    }
+  }
+}
+function importDropzone(onFiles) {
+  const input = h('input', { type: 'file', multiple: true, accept: '.md,.mdx,.txt,.rst,.adoc,.org', hidden: true,
+    onchange: () => { if (input.files.length) onFiles([...input.files]); input.value = '' } })
+  const zone = h('div', {
+    class: 'import-dropzone', role: 'button', tabindex: '0',
+    onclick: () => input.click(),
+    onkeydown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); input.click() } },
+    ondragover: event => { event.preventDefault(); zone.classList.add('drag-over') },
+    ondragleave: event => { if (!zone.contains(event.relatedTarget)) zone.classList.remove('drag-over') },
+    ondrop: event => {
+      event.preventDefault()
+      zone.classList.remove('drag-over')
+      const files = [...(event.dataTransfer?.files || [])]
+      if (files.length) onFiles(files)
+    },
+  },
+  h('span', { class: 'import-drop-icon' }, icon('upload')),
+  h('strong', { text: '拖拽文档到这里，或点击选择文件' }),
+  h('span', { class: 'import-drop-hint', text: '支持 .md、.mdx、.txt、.rst、.adoc、.org · 单文件 ≤ 5 MiB，总计 ≤ 20 MiB' }),
+  input)
+  return zone
+}
+function importSource(options, actionsApi) {
+  const preset = state.importPreset
+  state.importPreset = null
+  const types = [...scopeTypeLabels, templateScope].filter(([type]) => scopeOwnerOptions(options, type).length)
+  const initialScope = preset && types.some(([type]) => type === preset.scope_type) ? preset.scope_type : types[0][0]
+  const scope = select(types, initialScope, { 'aria-label': '目标作用域' })
+  const owner = h('select', { 'aria-label': '所属范围' })
+  const locality = select(localityLabels, 'portable', { 'aria-label': '存储方式' })
+  const updateScope = () => {
+    setScopeOwner(owner, options, scope.value)
+    locality.disabled = scope.value !== 'project'
+    if (locality.disabled) locality.value = 'portable'
+  }
+  scope.onchange = updateScope
+  updateScope()
+  if (preset && preset.scope_type === scope.value && [...owner.options].some(opt => opt.value === preset.scope_id))
+    owner.value = preset.scope_id
+  const target = () => ({ scope_type: scope.value, scope_id: owner.value, locality: locality.value })
+
+  const targetBar = h('div', { class: 'import-target-bar' },
+    h('span', { class: 'import-target-label', text: '写入目标' }),
+    h('div', { class: 'import-target-controls' }, scope, owner, locality))
+
+  let mode = state.importMode === 'directory' ? 'directory' : 'upload'
+  const queued = []
+  const fileChips = h('div', { class: 'import-file-list' })
+  const paste = h('textarea', { class: 'import-paste-input', placeholder: '也可直接粘贴笔记、设计稿或 Markdown 片段…', rows: 5 })
+  const uploadPrimary = button('开始提取记忆', () => actionsApi.quickUpload(target(), [...queued], paste.value), 'primary', 'sparkle')
+  const finderBtn = button('用 Finder 拖入', () => actionsApi.openFinderStaging(target()), 'ghost', 'folder')
+  function refreshUploadState() {
+    fileChips.replaceChildren(...queued.map((file, index) => h('span', { class: 'import-file-chip' },
+      icon('file'), h('span', { class: 'ellipsis', text: file.name, title: file.name }),
+      h('small', { text: formatBytes(file.size) }),
+      h('button', { type: 'button', class: 'chip-remove', 'aria-label': '移除 ' + file.name, onclick: () => { queued.splice(index, 1); refreshUploadState() } }, icon('close')))))
+    fileChips.hidden = !queued.length
+    const hasText = Boolean(paste.value.trim())
+    const count = queued.length + (hasText ? 1 : 0)
+    uploadPrimary.disabled = !count || !options.agent.current
+    uploadPrimary.lastChild.textContent = count ? '开始提取记忆（' + count + ' 项）' : '开始提取记忆'
+  }
+  paste.oninput = refreshUploadState
+  const dropzone = importDropzone(files => {
+    for (const file of files) {
+      if (!queued.some(item => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified))
+        queued.push(file)
+    }
+    refreshUploadState()
+  })
+  refreshUploadState()
+
+  const uploadPane = h('div', { class: 'import-pane stack' },
+    dropzone, fileChips,
+    h('div', { class: 'import-paste-box stack' },
+      h('label', { class: 'import-sublabel', text: '粘贴文本（可选）' }), paste),
+    h('div', { class: 'import-footer' },
+      h('div', { class: 'import-footer-meta' }, finderBtn,
+        h('span', { class: 'muted', text: options.agent.current ? '脱敏后由 ' + options.agent.current + ' 提取，审阅确认后入库' : '请先配置可用的后台执行 CLI' })),
+      actions(uploadPrimary)))
+
+  const dirInput = h('input', { class: 'import-dir-input', value: preset?.directory || options.imports.default_directory || '', placeholder: '输入本地目录的绝对路径，例如 /Users/…/docs' })
+  const scanDirBtn = button('扫描并提取', () => actionsApi.directory(target(), dirInput.value.trim(), true), 'primary', 'sparkle')
+  const draftDirBtn = button('仅创建草稿', () => actionsApi.directory(target(), dirInput.value.trim(), false), 'ghost')
+  const refreshDirState = () => {
+    const empty = !dirInput.value.trim()
+    scanDirBtn.disabled = empty || !options.agent.current
+    draftDirBtn.disabled = empty
+  }
+  dirInput.oninput = refreshDirState
+  refreshDirState()
+
+  const quickDirs = []
+  const seenDirs = new Set()
+  if (options.imports.default_directory) {
+    seenDirs.add(options.imports.default_directory)
+    quickDirs.push({ label: '默认目录 · ' + shortPath(options.imports.default_directory), path: options.imports.default_directory, accent: true })
+  }
+  for (const project of options.projects || []) {
+    for (const binding of project.bindings || []) {
+      if (binding.path && !seenDirs.has(binding.path) && quickDirs.length < 7) {
+        seenDirs.add(binding.path)
+        quickDirs.push({ label: project.name + ' · ' + shortPath(binding.path), path: binding.path, accent: false })
+      }
+    }
+  }
+  const quickRow = h('div', { class: 'import-quick-dirs' },
+    quickDirs.map(item => button(item.label, () => { dirInput.value = item.path; refreshDirState() },
+      'import-quick-chip' + (item.accent ? ' accent' : ''), 'folder', { title: item.path })),
+    button(options.imports.default_directory ? '修改默认目录' : '设置默认目录', () => go('settings'), 'ghost import-quick-settings', 'settings'))
+
+  const directoryPane = h('div', { class: 'import-pane stack' },
+    field('目录路径', dirInput),
+    quickRow,
+    h('p', { class: 'import-dir-hint', text: '允许根目录：' + options.allowRoots.map(shortPath).join('、') }),
+    h('div', { class: 'import-footer' },
+      h('span', { class: 'muted', text: '自动跳过隐藏目录、二进制文件与敏感密钥' }),
+      actions(draftDirBtn, scanDirBtn)))
+
+  const tabUpload = button('上传或粘贴', () => setMode('upload'), 'import-tab', 'upload')
+  const tabDir = button('扫描本地目录', () => setMode('directory'), 'import-tab', 'folder')
+  function setMode(next) {
+    mode = next
+    state.importMode = next
+    tabUpload.setAttribute('aria-pressed', String(mode === 'upload'))
+    tabDir.setAttribute('aria-pressed', String(mode === 'directory'))
+    uploadPane.hidden = mode !== 'upload'
+    directoryPane.hidden = mode !== 'directory'
+  }
+  setMode(mode)
+
+  return h('section', { class: 'panel import-workbench' },
+    targetBar,
+    h('div', { class: 'panel-body stack' },
+      h('div', { class: 'import-mode-bar' },
+        h('div', { class: 'import-mode-tabs', role: 'tablist' }, tabUpload, tabDir)),
+      uploadPane, directoryPane))
+}
+function importCoverage(coverage) {
+  const reasons = { ghostmem_state_dir: 'GhostMem 状态目录', excluded: '已过滤', symlink: '符号链接', unsupported: '格式不支持', too_large: '超出大小限制', unreadable: '无法读取', binary: '二进制', duplicate: '重复', empty: '空文档' }
+  const summary = '覆盖报告 · 已处理 ' + (coverage.processed?.length || 0) + ' · 已跳过 ' + (coverage.skipped?.length || 0)
+    + ((coverage.unprocessed?.length || 0) ? ' · 未处理 ' + coverage.unprocessed.length : '')
+  return h('details', { class: 'import-report' }, h('summary', { text: summary }),
+    coverage.interrupted && notice('第 ' + coverage.interrupted + ' 批调用中断，可点击重新扫描继续。', 'warn'),
+    [['processed', '已处理'], ['skipped', '已跳过'], ['unprocessed', '未处理']].map(([key, label]) => {
+      const files = coverage[key] || []
+      if (!files.length) return null
+      return h('div', {}, h('strong', { text: label + '（' + files.length + '）' }),
+        files.map(file => h('p', { text: file.path + ' · ' + (reasons[file.reason] || file.chunks + ' 块') })))
+    }))
+}
+function importDrafts(row, options, submit) {
+  const categories = options.categories.map(({ id, title }) => [id, title])
+  const filter = select([['', '全部分类'], ...categories], '', { 'aria-label': '筛选分类' })
+  const search = h('input', { type: 'search', placeholder: '筛选标题或正文', 'aria-label': '筛选草稿' })
+  const list = h('div', { class: 'stack' })
+  const selected = new Set()
+  const selectAll = h('input', { type: 'checkbox', 'aria-label': '全选当前筛选草稿' })
+  const apply = button('确认入库', () => {
+    const proposals = row.proposals.filter(item => selected.has(item.id)).map(item => ({ id: item.id, expectedVersion: item.version }))
+    confirm('确认入库', '将选中的 ' + proposals.length + ' 条草稿写入核心记忆并同步投影。', '确认入库',
+      () => submit('apply', { expectedSessionVersion: row.version, proposals }), { danger: false })
+  }, 'primary', 'check', { disabled: true })
+  const pendingRows = () => {
+    const query = search.value.trim().toLowerCase()
+    return row.proposals.filter(item => row.status === 'review' && item.status === 'pending' &&
+      (!filter.value || item.category === filter.value) &&
+      (item.title + ' ' + item.content).toLowerCase().includes(query))
+  }
+  const update = () => {
+    const visiblePending = pendingRows()
+    selectAll.disabled = !visiblePending.length
+    selectAll.checked = Boolean(visiblePending.length) && visiblePending.every(item => selected.has(item.id))
+    apply.disabled = !selected.size
+    apply.lastChild.textContent = '确认入库' + (selected.size ? '（' + selected.size + '）' : '')
+  }
+  selectAll.onchange = () => {
+    for (const item of pendingRows()) {
+      if (selectAll.checked) selected.add(item.id)
+      else selected.delete(item.id)
+    }
+    show(true)
+  }
+  function edit(item) {
+    const title = h('input', { value: item.title, required: true, maxlength: 200 })
+    const category = select(categories, item.category)
+    const topic = h('input', { value: item.topic, maxlength: 64 })
+    const summary = h('textarea', { value: item.summary, maxlength: 2000 })
+    const content = h('textarea', { value: item.content, required: true, maxlength: 50000, rows: 7 })
+    const tags = h('input', { value: item.tags.join(', '), placeholder: '用逗号分隔' })
+    const locality = select(localityLabels, item.locality, { disabled: row.target_scope_type !== 'project' })
+    const fields = h('div', { class: 'stack' }, field('标题', title), h('div', { class: 'field-grid' }, field('分类', category),
+      field('领域专题', topic)), field('摘要', summary), field('正文', content), field('标签', tags), field('存储方式', locality))
+    modalForm('编辑草稿', fields, '保存草稿', () => submit('proposals/' + item.id, {
+      expectedSessionVersion: row.version, expectedVersion: item.version, title: title.value, category: category.value,
+      topic: topic.value.trim() || null, summary: summary.value, content: content.value, locality: locality.value,
+      tags: tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
+    }, 'PATCH'))
+  }
+  function show(keepSelection = false) {
+    if (!keepSelection) selected.clear()
+    update()
+    const query = search.value.trim().toLowerCase()
+    const items = row.proposals.filter(item => (!filter.value || item.category === filter.value) &&
+      (item.title + ' ' + item.content).toLowerCase().includes(query))
+    list.replaceChildren(...items.map(item => {
+      const pending = row.status === 'review' && item.status === 'pending'
+      const checked = selected.has(item.id)
+      const card = h('article', { class: 'import-draft stack' + (checked ? ' selected' : '') })
+      const check = h('input', { type: 'checkbox', checked, 'aria-label': '选择 ' + item.title, onchange: () => {
+        if (check.checked) selected.add(item.id)
+        else selected.delete(item.id)
+        card.classList.toggle('selected', check.checked)
+        update()
+      } })
+      card.append(
+        h('div', { class: 'import-draft-head' },
+          h('div', { class: 'import-draft-title' }, pending && check, h('strong', { text: item.title })),
+          actions(badge(labelFor(categories, item.category)), item.topic && badge(item.topic), localityBadge(item.locality),
+            pending ? button('编辑', () => edit(item), 'ghost', 'edit') : badge(item.status === 'applied' ? '已入库' : '未入库', item.status === 'applied' ? 'ok' : ''))),
+        item.summary && h('p', { class: 'import-draft-summary', text: item.summary }),
+        prose(item.content),
+        item.tags.length && h('p', { class: 'import-draft-tags', text: item.tags.map(tag => '#' + tag).join('  ') }),
+        item.similarity.length && notice('相似记忆：' + item.similarity.map(match => match.title + '（' + Math.round(match.score * 100) + '%）').join('、'), 'warn'))
+      return card
+    }))
+    if (!items.length) list.append(empty('review', '没有匹配的草稿'))
+  }
+  filter.onchange = () => show()
+  search.oninput = () => show()
+  show()
+  return panel(panelHead('草稿审阅', row.proposals.length + ' 条草稿', row.status === 'review' && apply),
+    h('div', { class: 'panel-body stack' },
+      h('div', { class: 'import-draft-toolbar' },
+        row.status === 'review' && h('label', { class: 'check-row' }, selectAll, h('span', { text: '全选' })),
+        filter, search),
+      list))
+}
+function importStepper(status) {
+  const step = status === 'draft' ? 0 : ['queued', 'scanning'].includes(status) ? 1 : 2
+  const steps = ['准备资料', '提取扫描', '审阅入库']
+  return h('ol', { class: 'import-stepper', 'aria-label': '导入进度' }, steps.map((label, idx) =>
+    h('li', { class: idx < step ? 'done' : idx === step ? 'current' : '' },
+      h('span', { class: 'step-num', text: String(idx + 1) }), h('span', { text: label }))))
+}
+function sessionTitle(row) {
+  if (row.source_kind === 'staging') return '受管临时目录'
+  const parts = String(row.source_root || '').replace(/[/\\]+$/, '').split(/[/\\]/)
+  return parts[parts.length - 1] || shortPath(row.source_root)
+}
+function importRail(sessions, activeId) {
+  const head = panelHead('导入记录', sessions.length ? sessions.length + ' 条' : '',
+    activeId && button('新建', () => go('imports'), 'ghost', 'plus'))
+  const body = sessions.length
+    ? h('div', { class: 'import-session-list' }, sessions.slice(0, 12).map(item =>
+      h('button', { type: 'button', class: 'import-session-item' + (item.id === activeId ? ' active' : ''), onclick: () => go('imports', item.id) },
+        h('div', { class: 'import-session-top' },
+          h('span', { class: 'import-dot ' + (importStatusTone[item.status] || '') }),
+          h('strong', { class: 'ellipsis', text: sessionTitle(item), title: item.source_root }),
+          badge(importStatuses[item.status] || item.status, importStatusTone[item.status] || '')),
+        h('div', { class: 'import-session-meta' },
+          h('span', { class: 'ellipsis', text: shortPath(item.source_root), title: item.source_root }),
+          h('time', { text: fmt(item.created_at) })))))
+    : h('div', { class: 'import-rail-empty' }, h('p', { class: 'muted', text: '暂无导入记录' }))
+  return h('aside', { class: 'panel import-rail' }, head, body)
+}
+async function importsPage(route) {
+  const base = '/api/import/sessions'
+  const path = base + '/' + encodeURIComponent(route.id)
+  let [options, history, initial] = await Promise.all([api('/api/import/options'), api(base), route.id && api(path)])
+  const message = h('div', { role: 'status' })
+  const content = h('div', { class: 'section-stack import-main' })
+  const engineSlot = h('div', { class: 'import-engine-bar' })
+  const warnSlot = h('div')
+  function renderEngine(agent) {
+    const pill = h('div', { class: 'import-engine-pill' + (agent.current ? ' ready' : ' missing'), title: agentTooltip(agent) },
+      h('span', { class: 'import-dot ' + (agent.current ? 'ok' : 'warn') }),
+      h('span', { class: 'import-engine-name', text: '执行引擎：' + agentLabel(agent) }))
+    const refreshBtn = iconButton('重新检测执行引擎', 'refresh', async () => {
+      refreshBtn.disabled = true
+      try {
+        const refreshed = await api('/api/import/options?refresh=1')
+        toast(refreshed.agent.current ? '已检测执行引擎：' + refreshed.agent.current : '未检测到可用的执行引擎')
+        refresh(route)
+      } catch (err) { toast(responseError(err)) } finally { refreshBtn.disabled = false }
+    })
+    engineSlot.replaceChildren(pill, refreshBtn, button('设置', () => go('settings'), 'ghost', 'settings'))
+    warnSlot.replaceChildren(...(agent.current ? [] : [notice('未检测到通过安全预检的执行 CLI，请安装 pi / claude / codex / opencode / gemini 后点击右上角重新检测。', 'warn')]))
+  }
+  renderEngine(options.agent)
+  const header = pageHead('批量导入', '上传文档、粘贴笔记或扫描本地目录，审阅草稿后确认入库。', [engineSlot])
+  const rail = importRail(history.sessions, route.id)
+  let busy = false
+  const error = err => message.replaceChildren(...errorWithReload(err, reloadOnConflict(route)).filter(Boolean))
+  async function perform(action) {
+    if (busy) return
+    busy = true
+    message.replaceChildren()
+    try { await action() } catch (err) { error(err) } finally { busy = false }
+  }
+  if (!initial) {
+    const workbench = importSource(options, {
+      quickUpload: (target, files, text) => perform(async () => {
+        const created = await write('/api/import/staging', 'POST', { target, expectedConfigHash: options.configHash })
+        const sessionPath = base + '/' + encodeURIComponent(created.id)
+        const postNew = (action, body = {}) => write(sessionPath + '/' + action, 'POST', body)
+        if (files.length) await uploadDocuments(files, options, postNew)
+        if (text.trim()) await postNew('text', { text })
+        const fresh = await api(sessionPath)
+        await postNew('scan', { expectedVersion: fresh.version })
+        toast('已开始提取记忆')
+        go('imports', created.id)
+      }),
+      openFinderStaging: target => perform(async () => {
+        const created = await write('/api/import/staging', 'POST', { target, expectedConfigHash: options.configHash })
+        await write(base + '/' + encodeURIComponent(created.id) + '/open-folder', 'POST', {})
+        toast('已创建并打开临时文件夹')
+        go('imports', created.id)
+      }),
+      directory: (target, directory, autoScan) => perform(async () => {
+        if (!directory) throw Error('请输入目录路径。')
+        const created = await write(base, 'POST', { target, expectedConfigHash: options.configHash, sourceKind: 'directory', directory })
+        if (autoScan) {
+          await write(base + '/' + encodeURIComponent(created.id) + '/scan', 'POST', { expectedVersion: created.version })
+          toast('已开始扫描目录')
+        }
+        go('imports', created.id)
+      }),
+    })
+    return resultPage([header, warnSlot, message, h('div', { class: 'import-shell' }, workbench, rail)])
+  }
+  const post = (action, body = {}, method = 'POST') => write(path + '/' + action, method, body)
+  let row = initial
+  const running = () => ['queued', 'scanning'].includes(row.status)
+  const submit = async (action, body, method) => {
+    const result = await post(action, body, method)
+    if (action === 'apply') {
+      writeToast(result, '已入库 ' + result.memoryIds.length + ' 条记忆')
+      if (result.projectionError) message.replaceChildren(notice(result.projectionError, 'error'))
+    }
+    render(result.session || result)
+  }
+  function staging() {
+    const text = h('textarea', { placeholder: '粘贴 Markdown 或纯文本', rows: 4 })
+    const drop = importDropzone(files => perform(async () => {
+      await uploadDocuments(files, options, post)
+      render(await api(path))
+      toast('已上传 ' + files.length + ' 个文件')
+    }))
+    return h('div', { class: 'import-staging-grid' },
+      h('div', { class: 'stack' }, drop,
+        row.files.length ? h('div', { class: 'import-file-list' }, row.files.map(item => h('span', { class: 'import-file-chip' },
+          icon('file'), h('span', { class: 'ellipsis', text: item.original, title: item.original }),
+          h('small', { text: formatBytes(item.size) })))) : null),
+      h('div', { class: 'stack' }, field('补充粘贴文本', text), actions(button('保存文本', () => perform(async () => {
+        const result = await post('text', { text: text.value })
+        text.value = ''
+        render(await api(path))
+        toast('已保存 ' + result.name)
+      })))))
+  }
+  function render(next) {
+    row = next
+    const active = running()
+    const managed = row.source_kind === 'staging' && !row.cleaned_at && row.status !== 'expired'
+    const progress = row.progress
+    const label = scopeName({ scope_type: row.target_scope_type, scope_id: row.target_scope_id }, directory(options))
+    const pct = progress.total ? Math.min(100, Math.round((progress.processed / progress.total) * 100)) : 0
+    const controls = actions(
+      managed && button('打开文件夹', () => perform(() => post('open-folder')), '', 'folder'),
+      active ? button(row.run.cancel_requested ? '正在取消' : '取消扫描', () => perform(() => submit('cancel')), 'danger', null, { disabled: !!row.run.cancel_requested })
+        : !row.cleaned_at && row.status !== 'expired' && button(row.status === 'draft' ? '开始扫描' : '重新扫描',
+          () => perform(() => submit('scan', { expectedVersion: row.version })), 'primary', 'sparkle', { disabled: !options.agent.current }),
+      managed && !active && button('清理', () => confirm('清理临时目录', '永久删除此临时目录中的全部文件。', '确认清理',
+        async () => { await post('cleanup'); render(await api(path)) }), 'ghost danger', 'trash'))
+    const progressBox = (active || progress.total !== undefined) && h('div', { class: 'import-progress' },
+      active && (progress.total
+        ? h('progress', { class: 'import-progress-bar', max: '100', value: String(pct) })
+        : h('div', { class: 'import-progress-track' }, h('div', { class: 'import-progress-fill pulse' }))),
+      h('div', { class: 'import-metrics' },
+        h('span', { text: '引擎：' + (row.run.provider || options.agent.current || '—') }),
+        progress.total !== undefined && h('span', { text: '进度：' + progress.processed + ' / ' + progress.total + ' 块' }),
+        progress.calls !== undefined && h('span', { text: '调用：' + progress.calls + ' 次' }),
+        progress.proposals !== undefined && h('span', { text: '草稿：' + progress.proposals + ' 条' })))
+    content.replaceChildren(
+      h('section', { class: 'panel import-session-card' },
+        h('div', { class: 'import-session-header' },
+          h('div', { class: 'import-session-nav' }, button('新建导入', () => go('imports'), 'ghost', 'back'), importStepper(row.status)),
+          controls),
+        h('div', { class: 'panel-body stack' },
+          h('div', { class: 'import-meta-strip' },
+            badge(importStatuses[row.status] || row.status, importStatusTone[row.status] || ''),
+            badge(label + ' · ' + labelFor(localityLabels, row.target_locality)),
+            row.cleaned_at && badge('已清理'),
+            h('code', { class: 'path import-path-copy', title: '点击复制：' + row.source_root, text: shortPath(row.source_root), onclick: () => copy(row.source_root) })),
+          managed && !active && staging(),
+          row.run.error_message && notice(row.run.error_message, 'error'),
+          progressBox,
+          progress.total !== undefined && importCoverage(row.coverage))),
+      ...(!active && row.proposals.length ? [importDrafts(row, options, submit)] : []))
+    schedule()
+  }
+  let timer, polling = false
+  function schedule() {
+    clearTimeout(timer)
+    if (state.route !== route || document.hidden || !running() || polling) return
+    timer = setTimeout(async () => {
+      if (state.route !== route || document.hidden || !running()) return
+      polling = true
+      try {
+        const next = await api(path)
+        if (state.route === route && running() && next.run_id === row.run_id && next.version >= row.version) render(next)
+      } catch (err) { error(err) } finally { polling = false; schedule() }
+    }, 1000)
+  }
+  return resultPage([header, warnSlot, message, h('div', { class: 'import-shell' }, content, rail)], undefined, () => {
+    state.importVisibility = schedule
+    render(initial)
+  })
+}
+document.addEventListener('visibilitychange', () => {
+  state.importVisibility?.()
+  state.maintenanceVisibility?.()
+})
+
+const maintenanceKinds = { conflict: '冲突', duplicate: '重复合并', taxonomy: '分类优化', stale: '疑似过时' }
+const maintenanceStates = { queued: '排队中', running: '整理中', awaiting_review: '待裁决', succeeded: '已完成', failed: '失败', canceled: '已取消' }
+const maintenanceBase = '/api/maintenance'
+
+function maintenanceCard(item, dirs, submit) {
+  const { targets, kind, payload } = item
+  const category = id => dirs.categories.find(entry => entry.id === id)?.title || id
+  const metadata = row => [category(row.category), row.topic, ...(row.tags || [])].filter(Boolean).join(' · ')
+  const sides = targets.map((row, i) => h('section', { class: 'maintenance-side stack' },
+    h('div', { class: 'badge-row' }, targets.length > 1 && badge(i ? '右侧' : '左侧', 'accent'),
+      badge(labelFor([...scopeTypeLabels, templateScope], row.scope_type) + ' · ' + scopeName(row, dirs)),
+      localityBadge(row.locality), dateLabel(row.updated_at)),
+    h('strong', { text: row.title }), h('small', { text: metadata(row) }),
+    row.summary && h('p', { class: 'muted', text: row.summary }), prose(row.content),
+    item.evidence?.filter(entry => entry.id === row.id).map(entry => h('blockquote', {},
+      badge(entry.matched ? '证据匹配' : '证据未匹配', entry.matched ? 'ok' : 'warn'), prose(entry.quote)))))
+  const options = []
+  const send = choice => submit('proposals/' + item.id + '/resolve', { expectedVersion: item.version, ...choice })
+  const approve = (label, message, choice) => button(label, () => confirm(label, message, '确认' + label, () => send(choice)))
+  function edit() {
+    const revise = kind === 'stale'
+    const keep = select([['', '请选择保留项'], ...targets.map((row, i) => [row.id, (i ? '右侧 · ' : '左侧 · ') + row.title])], '', { required: true })
+    const text = payload.fields?.content ?? (revise ? targets[0].content : targets.map(row => row.content).join('\n\n'))
+    const content = h('textarea', { rows: 10, required: true, value: text })
+    const fields = h('div', { class: 'stack' }, !revise && field('保留项', keep), field(revise ? '修订正文' : '合并正文', content),
+      !revise && notice('保存后将修订保留项并归档另一条记忆。'))
+    modalForm(revise ? '修订记忆' : '合并编辑', fields, revise ? '确认修订' : '确认合并并归档',
+      () => send(revise ? { action: 'revise', content: content.value } : { action: 'merge', keep_id: keep.value, content: content.value }))
+  }
+  if (kind === 'conflict') {
+    targets.forEach((row, i) => options.push(approve(i ? '保留右侧' : '保留左侧',
+      '保留「' + row.title + '」，归档「' + targets[1 - i].title + '」。', { action: 'keep', keep_id: row.id })))
+    options.push(button('合并编辑', edit))
+  } else if (kind === 'duplicate') options.push(button('合并编辑', edit))
+  else if (kind === 'stale') options.push(approve('归档', '归档「' + targets[0].title + '」，保留历史记录。', { action: 'archive' }), button('修订', edit))
+  else options.push(approve('批准分类', '应用此条分类调整并同步投影。', { action: 'apply' }))
+  options.push(button('忽略', event => runAction(event, () => send({ action: 'ignore' })), 'ghost'))
+  const changes = kind === 'taxonomy' && Object.entries(payload).map(([key, value]) => {
+    const display = value => key === 'category' ? category(value) : String(value || '—')
+    return h('p', { text: ({ category: '分类', topic: '专题', tags: '标签' })[key] + '  ' + display(targets[0][key]) + ' → ' + display(value) })
+  })
+  return panel(panelHead(maintenanceKinds[kind], null, actions(...options)), h('div', { class: 'panel-body stack' },
+    h('p', { text: item.rationale }), kind === 'conflict' && h('ul', {}, payload.conflicts.map(text => h('li', { text }))),
+    changes, h('div', { class: targets.length > 1 ? 'maintenance-pair' : '' }, sides)))
+}
+
+async function maintenancePage(route) {
+  const base = maintenanceBase
+  const [status, dirs, history, reviews] = await Promise.all([api(base + '/status'), loadDirectory(), api(base + '/runs'), api(base + '/proposals')])
+  const plan = status.maintenance
+  const enabled = switchInput(plan.enabled, '启用定时整理')
+  const period = select([['24', '每天'], ['168', '每周'], ['custom', '自定义小时']], [24, 168].includes(plan.interval_hours) ? String(plan.interval_hours) : 'custom')
+  const hours = h('input', { type: 'number', min: 1, max: 720, required: true, value: plan.interval_hours })
+  const custom = field('间隔小时数', hours)
+  const scope = select([['all', '全部'], ['selected', '指定项目和分组']], plan.scope_mode)
+  const checks = []
+  const selection = h('div', { class: 'maintenance-choices' }, ['project', 'group'].map(type =>
+    h('div', {}, h('strong', { text: type === 'project' ? '项目' : '分组' }), scopeOwnerOptions(dirs, type).map(([id, name]) => {
+      const input = h('input', { type: 'checkbox', checked: plan[type + '_ids'].includes(id) })
+      checks.push({ type, id, input })
+      return h('label', { class: 'check-row' }, input, h('span', { text: name }))
+    }))))
+  function updatePlan() {
+    custom.hidden = period.value !== 'custom'
+    selection.hidden = scope.value !== 'selected'
+  }
+  period.onchange = scope.onchange = updatePlan
+  updatePlan()
+  const selected = type => checks.filter(item => item.type === type && item.input.checked && !selection.hidden).map(item => item.id)
+  const save = event => runAction(event, () => write('/api/config', 'PATCH', { expectedConfigHash: status.configHash,
+    maintenance: { enabled: enabled.checked, interval_hours: Number(custom.hidden ? period.value : hours.value),
+      scope_mode: scope.value, project_ids: selected('project'), group_ids: selected('group') } }), result => {
+    writeToast(result, '计划已保存')
+    refresh(route)
+  })
+  const submit = async (path, body) => {
+    const result = await write(base + '/' + path, 'POST', body)
+    writeToast(result, '已提交')
+    refresh(route)
+  }
+  const run = button('立即整理', event => runAction(event, () => submit('run', { expectedConfigHash: status.configHash })), 'primary', 'refresh', { disabled: !!status.active })
+  const progress = h('div', { class: 'stack', role: 'status' })
+  const report = row => {
+    const data = row.coverage
+    return [maintenanceStates[row.status], data.total !== undefined && '已覆盖 ' + data.processed + '/' + data.total,
+      data.calls !== undefined && '调用 ' + data.calls + ' 次', data.interrupted && '第 ' + data.interrupted + ' 批调用中断', data.proposals !== undefined && '提案 ' + data.proposals + ' 条', row.error_message].filter(Boolean).join(' · ')
+  }
+  let active = status.active, timer, busy = false
+  function poll() {
+    clearTimeout(timer)
+    if (state.route !== route || document.hidden || !active || busy) return
+    timer = setTimeout(async () => {
+      if (state.route !== route || document.hidden) return
+      busy = true
+      try {
+        active = await api(base + '/runs/' + active.id)
+        if (['queued', 'running'].includes(active.status)) showProgress()
+        else { active = null; refresh(route) }
+      } catch (error) { toast(responseError(error)) } finally { busy = false; poll() }
+    }, 1000)
+  }
+  function showProgress() {
+    progress.replaceChildren(actions(active && badge(report(active), 'accent'), active && button('取消整理', event =>
+      runAction(event, () => submit('runs/' + active.id + '/cancel', {})), 'danger', null, { disabled: !!active.cancel_requested })),
+    h('p', { class: 'muted', text: '下次计划时间  ' + (status.next_due_at ? fmt(status.next_due_at) : '—') }),
+    status.latest && !active ? h('p', { text: '上次覆盖报告  ' + report(status.latest) }) : '')
+  }
+  showProgress()
+  const policy = panel(panelHead('定时策略', null, actions(button('保存计划', save), run)), h('div', { class: 'panel-body stack' },
+    h('div', { class: 'maintenance-plan' }, h('label', { class: 'switch-row' }, '启用定时整理', enabled), field('周期', period), custom, field('范围', scope)),
+    selection, progress))
+  const focusProject = state.maintenanceProjectId ? dirs.byProject.get(state.maintenanceProjectId) : null
+  const focusBanner = focusProject && h('section', { class: 'panel maintenance-focus' },
+    h('div', { class: 'maintenance-focus-info' },
+      badge('项目整理', 'accent'),
+      h('strong', { text: focusProject.name }),
+      h('span', { class: 'muted', text: '仅扫描并筛选此项目的核心记忆，不影响全局定时策略。' })),
+    actions(
+      button('返回项目', () => go('projects', focusProject.id), 'ghost', 'back'),
+      button('切换全部范围', () => { state.maintenanceProjectId = ''; refresh(route) }, 'ghost'),
+      button('立即整理此项目', event => runAction(event, () => submit('run', { expectedConfigHash: status.configHash, projectId: focusProject.id })), 'primary', 'sparkle', { disabled: !!status.active })))
+  const items = focusProject
+    ? reviews.proposals.filter(item => item.targets.some(target => target.scope_type === 'project' && target.scope_id === focusProject.id))
+    : reviews.proposals
+  const list = h('div', { class: 'stack' })
+  const safe = items.filter(item => item.safeBatchEligible).slice(0, 100)
+  const batch = button('安全批量批准分类优化', () => confirm('安全批量批准分类优化',
+    h('div', { class: 'stack' }, '批准 ' + safe.length + ' 条分类调整并同步投影。',
+      safe.map(item => h('p', { text: item.targets[0].title + ' · ' + Object.values(item.payload).join(' / ') }))), '确认批量批准',
+    () => submit('proposals/batch-safe', { proposals: safe.map(({ id, version }) => ({ id, expectedVersion: version })) }), { danger: false }), '', 'check', { disabled: !safe.length })
+  const tabs = [['', '全部'], ...Object.entries(maintenanceKinds)].map(([kind, label]) => {
+    const count = items.filter(item => !kind || item.kind === kind).length
+    return button(label + ' ' + count, () => filter(kind), '', null, { 'aria-pressed': false, 'data-kind': kind })
+  })
+  function filter(kind) {
+    state.maintenanceKind = kind
+    tabs.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.kind === kind)))
+    const visible = items.filter(item => !kind || item.kind === kind)
+    list.replaceChildren(...(visible.length ? visible.map(item => maintenanceCard(item, dirs, submit)) : [empty('review', focusProject ? '「' + focusProject.name + '」暂无待裁决提案' : '暂无待裁决提案')]))
+  }
+  filter(state.maintenanceKind || '')
+  const records = h('details', { class: 'panel maintenance-history' }, h('summary', { text: '运行历史记录' }), history.runs.map(row =>
+    h('div', { class: 'actions' }, dateLabel(row.created_at), badge(row.trigger === 'scheduled' ? '定时' : '手动'), h('span', { text: report(row) }))))
+  return resultPage([pageHead('记忆整理'), h('div', { class: 'section-stack maintenance-page' }, focusBanner, policy,
+    h('div', { class: 'maintenance-tools' }, actions(...tabs), batch), list, records)], undefined, () => {
+    state.maintenanceVisibility = poll
+    poll()
+  })
+}
+
+
 async function settingsPage(route) {
-  const [settings, session] = await Promise.all([api('/api/config'), api('/api/session')])
+  const [settings, session, options] = await Promise.all([api('/api/config'), api('/api/session'), api('/api/import/options')])
   const cfg = settings.config
+  const provider = select([['auto', '自动'], ...options.agent.providers.map(item => [item.provider, item.provider + (item.available ? '（可用）' : '（不可用）')])], cfg.background_agent.provider)
+  const model = h('input', { class: 'inline-input', value: cfg.background_agent.model, maxlength: 200, placeholder: '使用 CLI 默认模型' })
+  const timeout = h('input', { type: 'number', min: 30, max: 3600, required: true, value: cfg.background_agent.timeout_seconds })
+  const defaultDirectory = h('input', { class: 'inline-input', value: cfg.imports.default_directory, placeholder: '绝对路径' })
   const globalRead = switchInput(cfg.scopes.allow_global_read, '允许读取全局记忆')
   const coreApproval = select([
     ['agent', 'AI 自主决定（推荐，不确定时自动进待审核）'],
@@ -2519,6 +3172,10 @@ async function settingsPage(route) {
     ['preferences', '仅用户明确偏好免审核'],
     ['none', '全部需人工审核'],
   ], cfg.scopes.core_approval, { 'aria-label': 'MCP 核心记忆审核策略' })
+  const instructionLanguage = select([
+    ['en', 'English（默认）'],
+    ['zh', '中文'],
+  ], cfg.integration.instruction_language || 'en', { 'aria-label': 'Agent 指令语言' })
   const autoRegister = switchInput(cfg.integration.auto_register, '新 Git 仓库自动接入')
   const autoRegisterMode = select([
     ['full', '完整模式（自动零侵入生成 .memory/）'],
@@ -2562,7 +3219,9 @@ async function settingsPage(route) {
     try {
       if (!Number.isInteger(retention.valueAsNumber) || retention.valueAsNumber < 1) throw Error('日志保留天数须为正整数。')
       const result = await write('/api/config', 'PATCH', { scopes: { allow_global_read: globalRead.checked, core_approval: coreApproval.value },
-        integration: { auto_register: autoRegister.checked, auto_register_mode: autoRegisterMode.value },
+        integration: { instruction_language: instructionLanguage.value, auto_register: autoRegister.checked, auto_register_mode: autoRegisterMode.value },
+        background_agent: { provider: provider.value, model: model.value.trim(), timeout_seconds: timeout.valueAsNumber },
+        imports: { default_directory: defaultDirectory.value.trim() },
         projection: Object.fromEntries(Object.entries(projection).map(([key, input]) => [key, input.valueAsNumber])),
         hooks: { enabled: hooks.checked }, extraction: { enabled: extraction.checked }, ui: { auth: uiAuth.checked }, daemon: { retention_days: retention.valueAsNumber }, expectedConfigHash: configHash })
       configHash = result.configHash
@@ -2596,8 +3255,14 @@ async function settingsPage(route) {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
   const policies = panel(h('form', { class: 'settings-form', onsubmit: saveConfig }, panelHead('记忆与处理策略'),
+    settingsRow('后台执行 Agent', agentLabel(options.agent), provider, 'label'),
+    h('div', { class: 'settings-row' }, agentChecks(options.agent)),
+    settingsRow('模型', '留空时使用 CLI 默认模型。', model, 'label'),
+    settingsRow('单次调用超时', '30–3600 秒', timeout, 'label'),
+    settingsRow('默认导入目录', '批量导入时可直接选择此目录。', defaultDirectory, 'label'),
     settingsRow('允许读取全局记忆', '允许 Agent 读取全局作用域的记忆。', globalRead, 'label'),
     settingsRow('MCP 核心记忆审核策略', '控制调用 MCP 的 AI 写入核心记忆时是否直接生效（后台自动提取始终进入待审核）。', coreApproval, 'label'),
+    settingsRow('Agent 指令语言', '控制写入全局或项目 AGENTS.md 及 MCP 引导的语言版本（保存后同步更新已接入客户端）。', instructionLanguage, 'label'),
     settingsRow('新 Git 仓库自动接入', 'Agent 在未注册的 Git 仓库调用 MCP 时自动识别并接入（开箱即用，跳过已手动解绑的目录）。', autoRegister, 'label'),
     settingsRow('自动接入默认模式', '', autoRegisterMode, 'label'),
     settingsRow('Hooks 总开关', '控制支持 Hook 的 Agent（Claude Code、Gemini CLI、Codex CLI）的记忆注入与会话捕获。', hooks, 'label'),
@@ -2622,7 +3287,7 @@ async function settingsPage(route) {
 }
 
 const pages = { overview: overviewPage, memories: memoriesPage, 'search-test': searchTestPage, sessions: sessionsPage, review: reviewPage,
-  groups: groupPage, projects: projectsPage, templates: templatesPage, agents: agentsPage, settings: settingsPage }
+  groups: groupPage, projects: projectsPage, templates: templatesPage, agents: agentsPage, imports: importsPage, maintenance: maintenancePage, settings: settingsPage }
 $('brand-mark').append(icon('ghost'))
 $('menu-toggle').append(icon('menu'))
 $('menu-toggle').addEventListener('click', () => setMenu($('menu-toggle').getAttribute('aria-expanded') !== 'true'))

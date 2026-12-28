@@ -347,18 +347,18 @@ test('index.md and project-mode AGENTS.md summarize group member relations and p
 
   // Untracked frontend/AGENTS.md gets local paths so the agent immediately knows sibling directories.
   const frontendAgents = readFileSync(join(frontend, 'AGENTS.md'), 'utf8')
-  expect(frontendAgents).toContain('### 项目与分组概览')
+  expect(frontendAgents).toContain('### Project & Group Overview')
   expect(frontendAgents).toContain(web.description)
-  expect(frontendAgents).toContain(`**所属分组 · ${group.name}**`)
-  expect(frontendAgents).toContain(`**frontend**（当前项目） — \`${frontend}\``)
+  expect(frontendAgents).toContain(`**Group · ${group.name}**`)
+  expect(frontendAgents).toContain(`**frontend** (current) — \`${frontend}\``)
   expect(frontendAgents).toContain(`**backend** — \`${backend}\``)
 
   // Tracked backend/AGENTS.md gets portable remote addresses and avoids leaking personal local paths.
   const backendAgents = readFileSync(join(backend, 'AGENTS.md'), 'utf8')
   expect(backendAgents).toContain('# Backend team notes')
-  expect(backendAgents).toContain('### 项目与分组概览')
+  expect(backendAgents).toContain('### Project & Group Overview')
   expect(backendAgents).toContain(api.description)
-  expect(backendAgents).toContain(`**所属分组 · ${group.name}**`)
+  expect(backendAgents).toContain(`**Group · ${group.name}**`)
   expect(backendAgents).toContain(web.repo_identity!)
   expect(backendAgents).not.toContain(frontend)
   expect(backendAgents).not.toContain(backend)

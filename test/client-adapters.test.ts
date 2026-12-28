@@ -26,6 +26,7 @@ const legacy = ['claude-code', 'gemini-cli', 'codex-cli']
 const extra = [
   { id: 'opencode', alias: 'opencode', key: 'mcp' },
   { id: 'pi', alias: 'pi', key: 'mcpServers' },
+  { id: 'zcode', alias: 'zcode', key: 'mcp' },
   { id: 'antigravity', alias: 'agy', key: 'mcpServers' },
   { id: 'cursor', alias: 'cursor', key: 'mcpServers' },
   { id: 'vscode', alias: 'vscode', key: 'servers' },
@@ -85,7 +86,7 @@ beforeEach(() => {
   mkdirSync(userHome)
   mkdirSync(project)
   mkdirSync(env.TMPDIR!)
-  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG', 'PI_CODING_AGENT_DIR'])
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG', 'PI_CODING_AGENT_DIR', 'ZCODE_HOME'])
     vi.stubEnv(key, undefined)
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value)
   argv = process.argv
@@ -136,6 +137,7 @@ function extraPaths(platform = process.platform): Record<ExtraClient, string> {
   return {
     opencode: join(env.XDG_CONFIG_HOME!, 'opencode', 'opencode.json'),
     pi: join(userHome, '.pi', 'agent', 'mcp.json'),
+    zcode: join(userHome, '.zcode', 'cli', 'config.json'),
     antigravity: join(userHome, '.gemini', 'config', 'mcp_config.json'),
     cursor: join(userHome, '.cursor', 'mcp.json'),
     vscode: join(desktop, 'Code', 'User', 'mcp.json'),
@@ -159,14 +161,14 @@ function expectedEntry(id: string, command = process.execPath) {
     }
   }
   return {
-    ...(id === 'vscode' || id === 'claude-code' ? { type: 'stdio' } : {}),
+    ...(id === 'vscode' || id === 'claude-code' || id === 'zcode' ? { type: 'stdio' } : {}),
     command,
     args,
     env,
   }
 }
 
-test('A45 previews all nine with explicit MCP-only instructions and retains the three-client default', () => {
+test('A45 previews all ten with explicit MCP-only instructions and retains the three-client default', () => {
   const defaults = legacyPaths()
   const additions = Object.values(extraPaths())
   const paths = [...defaults, ...additions]
@@ -271,28 +273,42 @@ test.each(extra)(
       '--experimental-hooks',
       '--instructions', 'none',
     ]
-    const original = {
-      unrelated: { keep: true },
-      [key]: { existing: { command: 'my-server' } },
-    }
+    const original =
+      id === 'zcode'
+        ? {
+            unrelated: { keep: true },
+            plugins: { enabledPlugins: { demo: true } },
+            mcp: { servers: { existing: { type: 'stdio', command: 'my-server', args: [] } } },
+          }
+        : {
+            unrelated: { keep: true },
+            [key]: { existing: { command: 'my-server' } },
+          }
+    const withGhostMem = (entry: unknown) =>
+      id === 'zcode'
+        ? {
+            ...original,
+            mcp: {
+              ...(original.mcp as Record<string, unknown>),
+              servers: {
+                ...((original.mcp as { servers: Record<string, unknown> }).servers),
+                ghostmem: entry,
+              },
+            },
+          }
+        : {
+            ...original,
+            [key]: { ...(original[key as keyof typeof original] as Record<string, unknown>), ghostmem: entry },
+          }
     const server = expectedEntry(id)
-    const installed = {
-      ...original,
-      [key]: { ...original[key], ghostmem: server },
-    }
+    const installed = withGhostMem(server)
     write(path, JSON.stringify(original))
     expect(JSON.parse(init(flags).stdout).files).toEqual([path])
     expect(json(path)).toEqual(installed)
     expect(JSON.parse(init(flags).stdout).files).toEqual([])
 
     const oldEntry = expectedEntry(id, join(sandbox, 'old-install', 'node'))
-    write(
-      path,
-      JSON.stringify({
-        ...original,
-        [key]: { ...original[key], ghostmem: oldEntry },
-      }),
-    )
+    write(path, JSON.stringify(withGhostMem(oldEntry)))
     expect(JSON.parse(init(flags).stdout).files).toEqual([path])
     expect(json(path)).toEqual(installed)
     expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual([
@@ -309,10 +325,7 @@ test.each(extra)(
         ? { ...server, enabled: false }
         : { ...server, args: ['user-changed'] }
     for (const entry of [custom, edited]) {
-      const contents = JSON.stringify({
-        ...original,
-        [key]: { ...original[key], ghostmem: entry },
-      })
+      const contents = JSON.stringify(withGhostMem(entry))
       write(path, contents)
       expect(init(flags).stderr).toContain(
         'preserved an existing user-managed MCP entry',

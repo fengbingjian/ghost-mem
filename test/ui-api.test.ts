@@ -589,7 +589,7 @@ test('A32 UI end-to-end link/group/memory/review/config/machine/export/sync agai
   const label = await api(a, 'PATCH', '/api/machine', { label: 'New UI Label', expectedMachineHash: machineHash }); expect(label.status, label.body).toBe(200); expect(label.json.machine.label).toBe('New UI Label')
   const exported = await api(a, 'GET', `/api/export?scope=workspace`); expect(exported.status).toBe(200); expect(exported.headers['content-disposition']).toContain('attachment'); expect(exported.json.memories.every((x: any) => !('machine_id' in x))).toBe(true)
   const clients = await api(a, 'GET', '/api/clients'); expect(clients.status).toBe(200); expect(clients.json.instructionSnippet).toContain('.memory/index.md')
-  expect(clients.json.agents.map((item: any) => item.id)).toEqual(['claude-code', 'gemini-cli', 'codex-cli', 'opencode', 'pi', 'antigravity', 'cursor', 'vscode', 'claude-desktop'])
+  expect(clients.json.agents.map((item: any) => item.id)).toEqual(['claude-code', 'gemini-cli', 'codex-cli', 'opencode', 'pi', 'zcode', 'antigravity', 'cursor', 'vscode', 'claude-desktop'])
   expect(clients.json.agents.filter((item: any) => item.supportsHooks).map((item: any) => item.id)).toEqual(['claude-code', 'gemini-cli', 'codex-cli'])
   expect(clients.json.agents.every((item: any) => typeof item.detected === 'boolean' && typeof item.hooksInstalled === 'boolean' && typeof item.mcpInstalled === 'boolean' && typeof item.installCommand === 'string' && typeof item.mcpSnippet === 'object')).toBe(true)
   expect((await api(a, 'POST', '/api/actions/sync')).status).toBe(200)
@@ -797,4 +797,47 @@ test('UI auth defaults to enabled and can be disabled via config ui.auth or --no
   const forcedAuth = await startCustom(['--auth'])
   expect(forcedAuth.url).toContain('#token=')
   expect((await request(forcedAuth.port, 'GET', '/api/session')).status).toBe(401)
+}, 30_000)
+
+test('UI defaults allowRoots to HOME when --allow-root is omitted while blocking outside paths and GHOSTMEM_HOME', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghostmem-default-root-')))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const userHome = join(root, 'user-home')
+  const state = join(userHome, '.ghostmem')
+  const repoInHome = join(userHome, 'workspace', 'demo-app')
+  const outside = join(root, 'outside-home')
+  mkdirSync(repoInHome, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  const ui = await startUiProcess(state, [], { HOME: userHome, USERPROFILE: userHome })
+  const a = await auth(ui)
+
+  const session = await api(a, 'GET', '/api/session')
+  expect(session.status).toBe(200)
+  expect(session.json.allowRoots).toEqual([realpathSync(userHome)])
+
+  const proj0 = await api(a, 'GET', '/api/projects')
+  expect(proj0.json.allowRoots).toEqual([realpathSync(userHome)])
+
+  // Linking a directory inside HOME succeeds out of the box.
+  const ok = await api(a, 'POST', '/api/projects', {
+    path: repoInHome,
+    mode: 'projection-only',
+    expectedConfigHash: proj0.json.configHash,
+  })
+  expect(ok.status, ok.body).toBe(200)
+
+  // Linking outside HOME or linking GHOSTMEM_HOME is still rejected.
+  const proj1 = await api(a, 'GET', '/api/projects')
+  expect((await api(a, 'POST', '/api/projects', {
+    path: outside,
+    mode: 'projection-only',
+    expectedConfigHash: proj1.json.configHash,
+  })).status).toBe(400)
+  const blockedState = await api(a, 'POST', '/api/projects', {
+    path: state,
+    mode: 'projection-only',
+    expectedConfigHash: proj1.json.configHash,
+  })
+  expect(blockedState.status).toBe(400)
+  expect(blockedState.json.error).toContain('GhostMem state directory')
 }, 30_000)

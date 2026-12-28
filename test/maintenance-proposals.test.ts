@@ -1,0 +1,246 @@
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, test, vi } from 'vitest'
+import { setup } from './fixtures/maintenance.js'
+import { uuid } from '../src/util.js'
+
+const request = (item: { id: string; version: number }) => ({ id: item.id, expectedVersion: item.version })
+
+test('normalized duplicates are local, honor locality and preserve history without calling the CLI', async () => {
+  const f = await setup()
+  f.save('Earlier', '  Build  TEST ')
+  f.save('Later', 'build test')
+  const result = await f.scan()
+  expect(result.status).toBe('awaiting_review')
+  expect(existsSync(f.log)).toBe(false)
+  const [item] = f.proposals()
+  expect(item.kind).toBe('duplicate')
+  const keep = item.target_ids[0]
+  f.apply({ action: 'merge', expectedVersion: 1, keep_id: keep, content: 'Run tests first' }, item.id)
+  const rows = f.db.prepare('SELECT id,status,content,supersedes_id FROM memories').all()
+  expect(rows).toHaveLength(3)
+  expect(rows).toContainEqual(expect.objectContaining({ status: 'archived', id: item.target_ids[1] }))
+  expect(rows).toContainEqual(expect.objectContaining({ status: 'active', supersedes_id: keep, content: 'Run tests first' }))
+  expect(readFileSync(join(f.project, '.memory/index.md'), 'utf8')).toContain('Run tests first')
+})
+
+test('four semantic kinds, explicit decisions, quote verification, safe metadata only and projection sync', async () => {
+  const f = await setup()
+  for (const [title, body] of [['Left','port 3000'],['Right','port 5000'],['Keep','Keep this'],['Copy','Copy that'],['Tax A','A'],['Tax B','B'],['Old','Old'],['Revise','Revise']]) f.save(title, body)
+  const run = await f.scan()
+  expect(run.status, String(run.error_message)).toBe('awaiting_review')
+  const items = f.proposals()
+  const conflict = items.find(item => item.kind === 'conflict')!
+  const duplicate = items.find(item => item.kind === 'duplicate')!
+  const taxonomy = items.filter(item => item.kind === 'taxonomy')
+  const stale = items.filter(item => item.kind === 'stale')
+  expect(items).toHaveLength(6)
+  expect(conflict.evidence?.map(entry => entry.matched)).toEqual([true,false])
+  expect(conflict.safe).toBe(false)
+  expect(() => f.apply({ expectedVersion: 1 }, conflict.id)).toThrow()
+  expect(() => f.apply({ action: 'keep', expectedVersion: 1 }, conflict.id)).toThrow()
+  expect(() => f.apply({ action: 'archive', expectedVersion: 1 }, conflict.id)).toThrow()
+  expect(() => f.apply({ action: 'apply', fields: { content: 'Injected' }, expectedVersion: 1 }, taxonomy[0].id)).toThrow()
+  for (const invalid of [conflict, duplicate, stale[0], taxonomy[0]]) {
+    expect(() => f.apply({ proposals: [taxonomy[0], invalid].map(request) })).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  }
+  const overlap = uuid()
+  f.db.prepare(`INSERT INTO maintenance_proposals(id,run_id,kind,dedupe_key,target_ids_json,expected_versions_json,action,payload_json,rationale,created_at,updated_at)
+    SELECT ?,run_id,kind,?,target_ids_json,expected_versions_json,action,payload_json,rationale,created_at,updated_at
+    FROM maintenance_proposals WHERE id=?`).run(overlap, overlap, taxonomy[0].id)
+  const competing = f.proposals().filter(item => item.target_ids.includes(taxonomy[0].target_ids[0]))
+  expect(competing).toHaveLength(2)
+  for (const item of competing) {
+    expect(item.safeBatchEligible).toBe(false)
+    expect(() => f.api('proposals/batch-safe', { proposals: [request(item)] })).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  }
+  expect(() => f.apply({ proposals: [request(taxonomy[0]), { id: overlap, expectedVersion: 1 }] })).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  f.apply({ action: 'ignore', expectedVersion: 1 }, overlap)
+  expect(f.db.prepare("SELECT count(*) AS count FROM memories WHERE status='active'").get()!.count).toBe(8)
+  expect(f.apply({ proposals: taxonomy.map(request) }).projectionConflicts).toEqual([])
+  expect(f.db.prepare("SELECT content FROM memories WHERE category='operations' AND status='active' ORDER BY content").all()).toEqual([{ content: 'A' }, { content: 'B' }])
+  f.apply({ action: 'keep', expectedVersion: 1, keep_id: conflict.target_ids[1] }, conflict.id)
+  f.apply({ action: 'merge', expectedVersion: 1, keep_id: duplicate.target_ids[0], content: 'Manual merge' }, duplicate.id)
+  for (const item of stale) f.apply(item.action === 'archive' ? { action: 'archive', expectedVersion: 1 }
+    : { action: 'revise', expectedVersion: 1, content: 'Human revision' }, item.id)
+  expect(f.db.prepare("SELECT count(*) AS count FROM memories WHERE status='archived'").get()!.count).toBe(3)
+  expect(f.db.prepare('SELECT count(*) AS count FROM memories').get()!.count).toBe(12)
+  expect(f.detail(String(run.id)).status).toBe('succeeded')
+})
+
+test('stale versions mark the proposal with no partial batch writes, and new coverage supersedes pending items', async () => {
+  const f = await setup()
+  f.save('Tax A')
+  f.save('Tax B')
+  await f.scan()
+  const first = f.proposals()
+  await f.scan()
+  const items = f.proposals()
+  expect(items).toHaveLength(2)
+  expect(f.db.prepare('SELECT status FROM maintenance_proposals WHERE id=?').get(first[0].id)!.status).toBe('superseded')
+  f.transaction(f.db, () => f.updateMemoryInTx(f.db, { snap: f.snapshot() }, { id: items[0].target_ids[0], content: 'Updated' }))
+  expect(() => f.apply({ proposals: items.map(request) })).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  expect(f.db.prepare('SELECT status FROM maintenance_proposals WHERE id=?').get(items[0].id)!.status).toBe('stale')
+  expect(f.proposals()).toHaveLength(1)
+  expect(f.db.prepare("SELECT count(*) AS count FROM memories WHERE category='operations'").get()!.count).toBe(0)
+})
+
+test('a scan that omits a conflict preserves it, while a matching conflict replaces it once', async () => {
+  const f = await setup()
+  f.save('Left', 'port 3000')
+  f.save('Right', 'port 5000')
+  f.save('Tax A')
+  await f.scan()
+  const original = f.proposals().find(item => item.kind === 'conflict')!
+  writeFileSync(f.log + '.omit-conflict', '')
+  expect((await f.scan()).status).toBe('awaiting_review')
+  expect(f.proposals().filter(item => item.kind === 'conflict')).toEqual([original])
+  f.db.prepare('UPDATE maintenance_proposals SET dedupe_key=? WHERE id=?').run('different-key', original.id)
+  unlinkSync(f.log + '.omit-conflict')
+  await f.scan()
+  const previous = f.proposals().filter(item => item.kind === 'conflict')
+  expect(previous).toHaveLength(2)
+  const replacement = previous.find(item => item.id !== original.id)!
+  f.db.prepare('UPDATE maintenance_proposals SET target_ids_json=? WHERE id=?')
+    .run(JSON.stringify([...replacement.target_ids].reverse()), replacement.id)
+  await f.scan()
+  const conflicts = f.proposals().filter(item => item.kind === 'conflict')
+  expect(conflicts).toHaveLength(2)
+  expect(conflicts).toContainEqual(original)
+  expect(conflicts.map(item => item.id)).not.toContain(replacement.id)
+})
+
+test('a failed second window preserves all earlier pending decisions and ignores its own competing rows', async () => {
+  const f = await setup()
+  f.save('Left', 'port 3000')
+  f.save('Right', 'port 5000')
+  f.save('Tax A')
+  const last = f.save('Tax B', 'B', { locality: 'machine' })
+  f.db.prepare("UPDATE memories SET updated_at='2000-01-01' WHERE id<>?").run(last.id)
+  f.db.prepare("UPDATE memories SET updated_at='2001-01-01' WHERE id=?").run(last.id)
+  await f.scan()
+  const before = f.proposals()
+  writeFileSync(f.log + '.fail-second', '')
+  const failed = await f.scan()
+  expect(failed.status).toBe('failed')
+  expect(JSON.parse(String(failed.progress_json)).processed).toBe(3)
+  expect(f.proposals()).toEqual(before)
+  expect(f.apply({ proposals: before.filter(item => item.kind === 'taxonomy').map(request) }).committed).toBe(true)
+})
+
+test('a pending conflict blocks a competing classification even in a filtered list', async () => {
+  const f = await setup()
+  f.save('Left', 'port 3000')
+  f.save('Right', 'port 5000')
+  writeFileSync(f.log + '.classify-left', '')
+  await f.scan()
+  const [item] = f.proposals('taxonomy')
+  expect(item.safeBatchEligible).toBe(false)
+  expect(() => f.api('proposals/batch-safe', { proposals: [request(item)] })).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+})
+
+test.each(['failed', 'canceled'])('pending conflicts from a %s run do not block a valid batch', async status => {
+  const f = await setup()
+  f.save('Left', 'port 3000')
+  f.save('Right', 'port 5000')
+  const old = await f.scan()
+  f.db.prepare('UPDATE automation_runs SET status=? WHERE id=?').run(status, old.id)
+  writeFileSync(f.log + '.omit-conflict', '')
+  writeFileSync(f.log + '.classify-left', '')
+  await f.scan()
+  const [item] = f.proposals()
+  expect(f.proposals()[0].safeBatchEligible).toBe(true)
+  expect(f.api('proposals/batch-safe', { proposals: [request(item)] })).toMatchObject({ committed: true })
+})
+
+test('selected scopes, private machine visibility, truncation, redaction and prompt budgets', async () => {
+  const f = await setup()
+  const group = f.group(f.db, 'create', 'Team', {})
+  f.createTemplate(f.db, { name: 'Shared' })
+  expect(f.expandScopes(f.snapshot().config).map(scope => scope.scope_type)).toEqual(['global','project','group','template'])
+  f.updateConfig(f.db, { maintenance: { scope_mode: 'selected', project_ids: [f.projectId], group_ids: [group.id] } }, f.snapshot().hash)
+  f.save('Global', 'Global', { scope_type: 'global', scope_id: 'global' })
+  f.save('Group', 'Group', { scope_type: 'group', scope_id: group.id })
+  vi.stubEnv('GHOSTMEM_MACHINE_ID', 'two')
+  const other = f.save('Tax Other', 'Private machine', { locality: 'machine' })
+  vi.stubEnv('GHOSTMEM_MACHINE_ID', 'one')
+  f.save('Tax Local', 'Local machine', { locality: 'machine' })
+  f.save('Large', 'password=hidden ' + 'x'.repeat(6000) + 'middle' + 'y'.repeat(3000))
+  for (let n = 0; n < 35; n++) f.save('Note ' + n, 'x'.repeat(1800) + n)
+  await f.scan()
+  const prompts = f.prompts()
+  expect(prompts.every(prompt => prompt.length <= 40000 && prompt.rows.length <= 30)).toBe(true)
+  const rows = prompts.flatMap(prompt => prompt.rows)
+  expect(rows).toHaveLength(38)
+  expect(JSON.stringify(rows)).not.toMatch(/Global|Private machine|hidden|middle/)
+  expect(rows.find(row => row.title === 'Large').truncated).toBe(true)
+  expect(JSON.stringify(f.proposals())).not.toContain(other.id)
+  vi.stubEnv('GHOSTMEM_MACHINE_ID', 'two')
+  expect(f.proposals()).toEqual([])
+  expect(f.api('runs')).toEqual({ runs: [] })
+})
+
+test('a hidden machine target is excluded from reviews and any previously opened decision becomes stale', async () => {
+  const f = await setup()
+  const memory = f.save('Tax Local', 'Local', { locality: 'machine' })
+  await f.scan()
+  const [item] = f.proposals()
+  vi.stubEnv('GHOSTMEM_MACHINE_ID', 'two')
+  f.save('Other', 'Other', { locality: 'machine' })
+  vi.stubEnv('GHOSTMEM_MACHINE_ID', 'one')
+  f.db.prepare("UPDATE memories SET machine_id='two' WHERE id=?").run(memory.id)
+  expect(f.proposals()).toEqual([])
+  expect(() => f.apply({ action: 'apply', expectedVersion: 1 }, item.id)).toThrow(expect.objectContaining({ code: 'CONFLICT' }))
+  expect(f.db.prepare('SELECT status FROM maintenance_proposals WHERE id=?').get(item.id)!.status).toBe('stale')
+})
+
+test('the 100-proposal cap rotates through duplicate groups and never calls a model for them', async () => {
+  const f = await setup()
+  for (let i = 0; i < 105; i++) f.save('Copy ' + i, 'Same text')
+  const first = await f.scan()
+  expect(JSON.parse(String(first.coverage_json))).toMatchObject({ calls: 0, proposals: 100, remaining: 4 })
+  const firstSet = new Set(f.proposals().map(item => item.target_ids[1]))
+  const second = await f.scan()
+  expect(JSON.parse(String(second.coverage_json)).proposals).toBe(100)
+  expect(f.proposals().filter(item => !firstSet.has(item.target_ids[1]))).toHaveLength(4)
+  expect(existsSync(f.log)).toBe(false)
+})
+
+test('a run stops after 20 calls and continues at the next chronological window', async () => {
+  const f = await setup()
+  for (let i = 0; i < 22; i++) {
+    const item = f.save('Note ' + i, 'note ' + i, { locality: i % 2 ? 'machine' : 'portable' })
+    f.db.prepare('UPDATE memories SET updated_at=? WHERE id=?').run(new Date(1000 * i).toISOString(), item.id)
+  }
+  const first = await f.scan()
+  expect(JSON.parse(String(first.coverage_json))).toMatchObject({ calls: 20, processed: 20, remaining: 2 })
+  await f.scan()
+  expect(f.prompts().slice(20,22).map(prompt => prompt.rows[0].title)).toEqual(['Note 20','Note 21'])
+})
+
+test('conflict merge needs a valid keeper and edited body, and ignoring a stale suggestion leaves memory active', async () => {
+  const f = await setup()
+  f.save('Left', 'port 3000')
+  f.save('Right', 'port 5000')
+  f.save('Old')
+  await f.scan()
+  const conflict = f.proposals().find(item => item.kind === 'conflict')!
+  const old = f.proposals().find(item => item.kind === 'stale')!
+  const choice = { action: 'merge', expectedVersion: 1, keep_id: conflict.target_ids[0] }
+  expect(() => f.apply(choice, conflict.id)).toThrow()
+  expect(() => f.apply({ ...choice, keep_id: old.target_ids[0], content: 'Neither' }, conflict.id)).toThrow()
+  f.apply({ ...choice, content: 'port 4000' }, conflict.id)
+  f.apply({ action: 'ignore', expectedVersion: 1 }, old.id)
+  expect(f.db.prepare("SELECT content FROM memories WHERE status='active' ORDER BY content").all()).toEqual([{ content: 'Old' }, { content: 'port 4000' }])
+  expect(f.db.prepare("SELECT status FROM memories WHERE title='Right'").get()!.status).toBe('archived')
+})
+
+test('an expired run cannot send a prompt even after executor takeover', async () => {
+  const f = await setup()
+  f.save('Tax A')
+  const id = f.tick()
+  f.db.prepare("UPDATE automation_runs SET started_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(id)
+  await f.execute()
+  expect(f.detail(id)).toMatchObject({ status: 'failed', error_code: 'timeout' })
+  expect(existsSync(f.log)).toBe(false)
+})

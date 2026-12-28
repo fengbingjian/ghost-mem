@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { realpathSync, readFileSync, existsSync } from 'node:fs'
+import { realpathSync, readFileSync, existsSync, statSync } from 'node:fs'
 import { isAbsolute, resolve, dirname, join } from 'node:path'
 import { parseDocument, isMap, isSeq, type Document } from 'yaml'
 import { z } from 'zod'
 import { home, hash, atomic, fault } from './util.js'
 
 export const coreApprovalModes = ['agent', 'all', 'preferences', 'none'] as const
+export const instructionLanguages = ['en', 'zh'] as const
+export type InstructionLanguage = (typeof instructionLanguages)[number]
 export const id = z.uuidv7(),
   name = z
     .string()
@@ -33,6 +35,36 @@ export const projectionSchema = z.strictObject({
   inline_doc_max_entries: z.int().min(0).max(20).default(3),
   inline_doc_max_bytes: z.int().min(0).max(8192).default(3072),
 })
+
+export const agentProviders = ['pi', 'claude', 'codex', 'opencode', 'gemini'] as const
+export const automationSettings = {
+  background_agent: z.strictObject({
+    provider: z.enum(['auto', ...agentProviders]).default('auto'),
+    model: z.string().regex(/^(?!-)[A-Za-z0-9._:/@#-]{0,200}$/).default(''),
+    timeout_seconds: z.int().min(30).max(3600).default(600),
+  }),
+  imports: z.strictObject({
+    default_directory: z.string().refine((path) => !path || (
+      isAbsolute(path) && !/\p{Cc}/u.test(path) && resolve(path) !== '/' && resolve(path) !== home
+    ), 'Invalid imports.default_directory').default(''),
+  }),
+  maintenance: z.strictObject({
+    enabled: z.boolean().default(false),
+    interval_hours: z.int().min(1).max(720).default(168),
+    scope_mode: z.enum(['all', 'selected']).default('all'),
+    project_ids: z.array(id).default([]),
+    group_ids: z.array(id).default([]),
+  }),
+}
+
+export function importDirectory(value: string) {
+  const path = automationSettings.imports.shape.default_directory.parse(value)
+  if (!path) return ''
+  const directory = realpathSync(path)
+  if (!statSync(directory).isDirectory() || directory === '/' || directory === canonical(home))
+    throw Error('Invalid imports.default_directory')
+  return automationSettings.imports.shape.default_directory.parse(directory)
+}
 
 const schema = z
   .object({
@@ -67,6 +99,7 @@ const schema = z
     integration: z
       .object({
         instruction_mode: z.enum(['global', 'project']).default('global'),
+        instruction_language: z.enum(instructionLanguages).default('en'),
         auto_register: z.boolean().default(true),
         auto_register_mode: z.enum(['full', 'mcp-only']).default('full'),
       })
@@ -87,6 +120,9 @@ const schema = z
       .strict()
       .prefault({}),
     projection: projectionSchema.prefault({}),
+    background_agent: automationSettings.background_agent.prefault({}),
+    imports: automationSettings.imports.prefault({}),
+    maintenance: automationSettings.maintenance.prefault({}),
     daemon: z
       .object({ retention_days: z.int().positive().default(30) })
       .strict()
@@ -139,6 +175,13 @@ function validate(raw: unknown) {
       throw Error('unknown template reference')
   }
   const projectIds = new Set(c.projects.map((p) => p.id))
+  const { scope_mode, project_ids, group_ids } = c.maintenance
+  const selected = [...project_ids, ...group_ids]
+  unique(selected)
+  if ((scope_mode === 'selected') !== (selected.length > 0))
+    throw Error('Invalid maintenance scope selection')
+  if (project_ids.some((id) => !projectIds.has(id)) || group_ids.some((id) => !c.groups.some((g) => g.id === id)))
+    throw Error('Unknown maintenance scope')
   for (const p of c.projects) {
     const links = new Set<string>()
     for (const target of p.linked_projects) {
@@ -181,6 +224,10 @@ function patch(doc: Document, path: (string | number)[], a: any, b: any) {
     return
   }
   if (isSeq(node)) {
+    if (path[0] === 'maintenance') {
+      doc.setIn(path, doc.createNode(b))
+      return
+    }
     const key = (x: any) => x.id ?? x
     const keys = b.map(key)
     for (let i = a.length - 1; i >= 0; i--)

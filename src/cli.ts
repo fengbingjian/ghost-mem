@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
-import { coreApprovalModes, configPath, snapshot, resolveContext, type Config } from './config.js'
+import { automationSettings, coreApprovalModes, configPath, instructionLanguages, snapshot, resolveContext, type Config } from './config.js'
 import { openDB, bootstrap, recoverWorkspaceIfNeeded, transaction, type DB } from './db.js'
 import { AccessBoundary } from './access.js'
 import { home } from './util.js'
@@ -17,7 +17,9 @@ import { fence } from './security/fence.js'
 import { redact } from './security/redact.js'
 import { WorkerRunner } from './worker.js'
 import { daemonStatus, start, serve } from './daemon.js'
-import { configureClientInstructions, init, instructionModes, setInstructionMode, type InstructionMode } from './init.js'
+import { parentPort } from 'node:worker_threads'
+import { work } from './automation/executor.js'
+import { configureClientInstructions, init, instructionModes, setInstructionLanguage, setInstructionMode, type InstructionMode } from './init.js'
 import { loadMachine, machineSnapshot, registerMachine, setMachineLabel } from './machine.js'
 import { backupFull, doctor as runDoctor } from './services.js'
 import { startUi, type UiOptions } from './ui.js'
@@ -29,7 +31,7 @@ import { planWorkspaceImportFromHome } from './bundle/plan.js'
 import { ImportConflictError } from './bundle/types.js'
 import { assertImportReady } from './bundle/recovery.js'
 
-process.umask(0o077)
+if (!parentPort) process.umask(0o077)
 const cli = new Command()
   .name('ghostmem')
   .version(version)
@@ -408,6 +410,18 @@ cli
       )
     else process.stdout.write(text)
   })
+cli.command('automation', { hidden: true }).command('work').option('--once').action(async ({ once }) => {
+  bootstrap()
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  if (parentPort) parentPort.once('message', stop)
+  else {
+    process.once('SIGTERM', stop)
+    process.once('SIGINT', stop)
+  }
+  try { await work(Boolean(once), controller.signal, !!parentPort) }
+  finally { parentPort?.close() }
+})
 const daemon = cli.command('daemon')
 daemon
   .command('start')
@@ -424,9 +438,9 @@ config.command('show').action(() => out(bootstrap().config))
 config
   .command('validate')
   .action(() => { recoverWorkspaceIfNeeded(); out({ valid: true, hash: snapshot().hash }) })
-function setting(c: Config, path: string) {
+function setting(c: Config, path: string): { parent: Record<string, unknown>; key: string } {
   const [section, key, ...more] = path.split('.')
-  if (!['scopes', 'daemon', 'extraction', 'hooks', 'ui', 'integration', 'projection'].includes(section))
+  if (!['scopes', 'daemon', 'extraction', 'hooks', 'ui', 'integration', 'projection', ...Object.keys(automationSettings)].includes(section))
     throw Error('unknown setting')
   if (section === 'hooks' && key === 'agents') {
     if (
@@ -439,6 +453,8 @@ function setting(c: Config, path: string) {
       key: more[0],
     }
   }
+  if (!key && !more.length && Object.hasOwn(automationSettings, section))
+    return { parent: c as unknown as Record<string, unknown>, key: section }
   if (more.length || !Object.hasOwn(c[section as keyof Config], key))
     throw Error('unknown setting')
   return { parent: c[section as keyof Config] as Record<string, unknown>, key }
@@ -448,7 +464,9 @@ config.command('get <path>').action((path) => {
   out(parent[key])
 })
 config.command('set <path> <value>').action((path, value) => run((db) => {
-  const parsed = parse(value)
+  const section = path.split('.')[0]
+  const stringSetting = path === 'background_agent.model' || path === 'imports.default_directory'
+  const parsed = stringSetting && !/^["']/.test(value) ? value : parse(value)
   if (path === 'scopes.core_approval' && !coreApprovalModes.some((mode) => mode === parsed))
     throw Error('core_approval must be agent, all, preferences, or none')
   if (path === 'integration.instruction_mode') {
@@ -457,10 +475,27 @@ config.command('set <path> <value>').action((path, value) => run((db) => {
     for (const warning of result.warnings) process.stderr.write(`${warning}\n`)
     return result.mode
   }
+  if (path === 'integration.instruction_language') {
+    if (!instructionLanguages.some((lang) => lang === parsed)) throw Error('instruction language must be en or zh')
+    const result = setInstructionLanguage(db, parsed as 'en' | 'zh')
+    for (const warning of result.warnings) process.stderr.write(`${warning}\n`)
+    return result.language
+  }
   if (path === 'integration.auto_register' && typeof parsed !== 'boolean')
     throw Error('auto_register must be true or false')
   if (path === 'integration.auto_register_mode' && parsed !== 'full' && parsed !== 'mcp-only')
     throw Error('auto_register_mode must be full or mcp-only')
+  if (Object.hasOwn(automationSettings, section)) {
+    const snap = snapshot()
+    if (path === section) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('automation section must be an object')
+      updateConfig(db, { [section]: parsed }, snap.hash)
+      return setting(snapshot().config, path).parent[path]
+    }
+    const { key } = setting(snap.config, path)
+    updateConfig(db, { [section]: { [key]: parsed } }, snap.hash)
+    return setting(snapshot().config, path).parent[key]
+  }
   if (path.startsWith('projection.')) {
     const snap = snapshot()
     const { key } = setting(snap.config, path)

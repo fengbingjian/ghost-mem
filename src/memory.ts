@@ -7,7 +7,7 @@ import { redact } from './security/redact.js'
 import { hash, now, uuid, fault } from './util.js'
 import { categoryIds, coreCategory, normalizeTopic, diagnoseTopic, type Category } from './taxonomy.js'
 import { projectedMemoryPaths } from './projection/render.js'
-import { buildFtsQuery, coreCategorySearchText, tokenizeForFtsIndex } from './search-text.js'
+import { buildFtsQuery, coreCategorySearchText, titleTokens, tokenizeForFtsIndex } from './search-text.js'
 import { assertImportReady } from './bundle/recovery.js'
 export { buildFtsQuery, tokenizeForFtsIndex } from './search-text.js'
 
@@ -24,7 +24,7 @@ type MemoryFields = {
   topic: string | null
   tags: string
 }
-type MemoryRow = MemoryFields & {
+export type MemoryRow = MemoryFields & {
   id: string
   scope_type: Scope
   scope_id: string
@@ -188,10 +188,42 @@ function visibleGet(db: DB, id: string, machine = machineId()): MemoryRow | unde
   return row && visibleMemoryRow(row, machine) ? row : undefined
 }
 
-function writeResult(db: DB, ctx: ScopeContext, row: MemoryRow) {
+function findSimilarMemories(db: DB, row: MemoryRow) {
+  const queryTerms = titleTokens(row.title)
+  if (!queryTerms.length) return []
+  const match = queryTerms.slice(0, 12).map((token) => `"${token}"`).join(' OR ')
+  const visible = visibleMemory(machineId())
+  try {
+    const candidates = db.prepare(`SELECT m.id, m.title, m.tier, m.category, m.topic FROM memories m
+      JOIN memories_fts ON memories_fts.rowid = m.rowid_id
+      WHERE m.status = 'active' AND m.scope_type = ? AND m.scope_id = ? AND m.tier = ? AND m.id <> ?
+        AND ${visible.sql} AND memories_fts MATCH ?
+      ORDER BY bm25(memories_fts), m.updated_at DESC, m.id DESC LIMIT 10`)
+      .all(row.scope_type, row.scope_id, row.tier, row.id, ...visible.params, match) as {
+        id: string; title: string; tier: 'core' | 'episodic'; category: string; topic: string | null
+      }[]
+    const querySet = new Set(queryTerms)
+    return candidates.filter((candidate) => {
+      const other = titleTokens(candidate.title)
+      if (!other.length) return false
+      const shared = other.filter((t) => querySet.has(t)).length
+      const minLen = Math.min(querySet.size, other.length)
+      return shared >= 2 || (minLen <= 2 && shared >= 1 && shared / minLen >= 0.5)
+    }).slice(0, 3)
+  } catch {
+    return []
+  }
+}
+
+function writeResult(db: DB, ctx: ScopeContext, row: MemoryRow, checkSimilar = false) {
   const result = memoryResult(db, ctx, row)
   const warning = row.tier === 'core' ? diagnoseTopic(row.topic) : null
-  return warning ? { ...result, topic_warning: warning } : result
+  const similar = checkSimilar ? findSimilarMemories(db, row) : []
+  return {
+    ...result,
+    ...(warning ? { topic_warning: warning } : {}),
+    ...(similar.length ? { similar_memories: similar } : {}),
+  }
 }
 
 function memoryResult(
@@ -425,7 +457,20 @@ function coreApproval(db: DB, ctx: ScopeContext, args: Args, human: boolean, fie
   return { status: 'active', approved_by: args.user_confirmed === true ? 'user_explicit' : 'agent_auto' } as const
 }
 
-function save(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+export function saveCoreInTx(db: DB, ctx: ScopeContext, args: Args, human = true) {
+  if (args.tier !== 'core' || args.status !== undefined) denied()
+  assertImportReady(db)
+  return saveInTx(db, ctx, args, human)
+}
+export function updateMemoryInTx(db: DB, ctx: ScopeContext, args: Args, human = true) {
+  assertImportReady(db)
+  return updateInTx(db, ctx, args, human)
+}
+export function archiveMemoryInTx(db: DB, ctx: ScopeContext, id: string, expectedVersion?: number) {
+  return updateMemoryInTx(db, ctx, { id, status: 'archived', expectedVersion }, true)
+}
+function saveInTx(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  if (!db.isTransaction) throw new Error('Memory writes must run inside a transaction')
   const scopeId = selectWriteScope(ctx, args.scope_type, args.scope_id, human)
   const tier = args.tier ?? (args.scope_type === 'template' ? 'core' : undefined)
   if (tier !== 'core' && tier !== 'episodic')
@@ -437,8 +482,7 @@ function save(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   if (tier === 'episodic' && args.scope_type !== 'project') denied()
   const confidence = parseConfidence(args.confidence)
   const fields = memoryFields(args, tier)
-  return writeWithConfig(db, ctx, () => {
-    const approval = tier === 'core'
+  const approval = tier === 'core'
       ? coreApproval(db, ctx, args, human, fields, args.scope_type, scopeId)
       : { status: 'active' as const }
     return writeResult(db, ctx,
@@ -452,8 +496,11 @@ function save(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
         source: human ? 'manual' : 'mcp',
         locality,
       }),
+      true,
     )
-  })
+}
+function save(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  return writeWithConfig(db, ctx, () => saveInTx(db, ctx, args, human))
 }
 
 function replaceCore(db: DB, old: MemoryRow, nextId: string, ts: string): void {
@@ -466,11 +513,14 @@ function replaceCore(db: DB, old: MemoryRow, nextId: string, ts: string): void {
 }
 
 function update(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  return writeWithConfig(db, ctx, () => updateInTx(db, ctx, args, human))
+}
+function updateInTx(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  if (!db.isTransaction) throw new Error('Memory writes must run inside a transaction')
   if (args.status !== undefined && (!human || args.status !== 'archived')) denied()
   if (args.machine_id !== undefined) denied()
   if (!human && (args.scope_type !== undefined || args.scope_id !== undefined)) denied()
-  return writeWithConfig(db, ctx, () => {
-    const old = visibleGet(db, args.id)
+  const old = visibleGet(db, args.id)
     if (!old || (!human && old.scope_type === 'template') || !scopeAccessible(ctx, old.scope_type, old.scope_id, human)) denied()
     if (old.status !== 'active') throw new Error('Only active memories can be updated')
     if (args.expectedVersion !== undefined && old.version !== args.expectedVersion) throw Object.assign(Error('memory conflict: version changed'), { code: 'CONFLICT' })
@@ -552,7 +602,6 @@ function update(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
     })
     if (approval.status === 'active') replaceCore(db, old, revision.id, revision.updated_at)
     return writeResult(db, ctx, revision)
-  })
 }
 
 function readScope(ctx: ScopeContext, scopes?: SearchScope[], human = false, linkedIds: string[] = []) {

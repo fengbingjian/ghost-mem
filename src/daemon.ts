@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { Worker } from 'node:worker_threads'
 import {
   watch,
   mkdirSync,
@@ -12,10 +13,20 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { coordinated, openDB, transaction, type DB } from './db.js'
+import { setBusyWait } from './lock.js'
 import { home, uuid, atomic, hash } from './util.js'
 import { snapshot } from './config.js'
 import { WorkerRunner } from './worker.js'
 import { sync } from './projection.js'
+
+export function wakeExecutor() {
+  const daemon = daemonStatusReadOnly()
+  if (daemon.running && !daemon.stopping) return
+  const child = spawn(process.execPath, [process.argv[1], 'automation', 'work', '--once'],
+    { detached: true, shell: false, stdio: 'ignore' })
+  child.on('error', error => console.error(error.message))
+  child.unref()
+}
 
 // A receipt authorizes pruning only the unchanged file we actually moved.
 function pruneProcessed(db: DB, processed: string, cutoff: number) {
@@ -124,6 +135,8 @@ export async function serve() {
   }
   const db = openDB(),
     runner = new WorkerRunner(db)
+  // Inbox and projection transactions share this connection with the 350 ms loop.
+  setBusyWait(db, 50)
   if (!renew(true)) {
     db.close()
     throw Error('daemon already running')
@@ -131,6 +144,13 @@ export async function serve() {
   let stop = false,
     dirty = true
   const watchers: ReturnType<typeof watch>[] = []
+  let automation: Worker | undefined
+  function startAutomation() {
+    const worker = new Worker(new URL(import.meta.url), { argv: ['automation', 'work'] })
+    worker.on('error', error => console.error(error.message))
+    worker.once('exit', () => { automation = undefined })
+    automation = worker
+  }
   try {
     atomic(pid, String(process.pid))
     mkdirSync(inbox, { recursive: true, mode: 0o700 })
@@ -153,6 +173,7 @@ export async function serve() {
     let poll = 0,
       prune = 0
     while (!stop && renew()) {
+      if (!automation) startAutomation()
       if (dirty || Date.now() >= poll) {
         dirty = false
         poll = Date.now() + 5000
@@ -166,12 +187,19 @@ export async function serve() {
             prune = Date.now() + 3600000
           }
         } catch (e) {
-          console.error(String(e))
+          if (/database (?:is |table is )?(?:locked|busy)/i.test(String(e))) dirty = true
+          else console.error(String(e))
         }
       }
       await delay(350)
     }
   } finally {
+    const worker = automation
+    if (worker) {
+      const exited = new Promise<void>(resolve => worker.once('exit', resolve))
+      worker.postMessage('stop')
+      await exited
+    }
     for (const w of watchers) w.close()
     db.close()
     coordinated((lock) => {

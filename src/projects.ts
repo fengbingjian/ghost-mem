@@ -1,4 +1,4 @@
-import { coreApprovalModes } from './config.js'
+import { automationSettings, coreApprovalModes, importDirectory, instructionLanguages } from './config.js'
 import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
@@ -20,8 +20,9 @@ import {
 import { coordinated, identities, transaction, type DB } from './db.js'
 import { sync } from './projection.js'
 import { recoverPendingImport } from './bundle/recovery.js'
-import { setInstructionMode } from './init.js'
+import { updateInstructionSettings } from './init.js'
 import { now, uuid } from './util.js'
+import { redact } from './security/redact.js'
 
 export function find<T extends { id: string; name: string }>(
   items: T[],
@@ -57,12 +58,13 @@ export function changeDetailed<T>(db: DB, fn: (c: Config) => T, expectedConfigHa
   return { ...committed, projectionConflicts: projectionConflicts(db) }
 }
 export function change<T>(db: DB, fn: (c: Config) => T) { return changeDetailed(db, fn).result }
-type ConfigPatch = Partial<Pick<Config, 'scopes' | 'hooks' | 'daemon' | 'extraction' | 'ui'>> & {
+type AutomationSection = keyof typeof automationSettings
+type ConfigPatch = { [K in AutomationSection]?: Partial<Config[K]> } & Partial<Pick<Config, 'scopes' | 'hooks' | 'daemon' | 'extraction' | 'ui'>> & {
   projection?: Partial<Config['projection']>
   integration?: Partial<Config['integration']>
 }
 export function updateConfig(db: DB, patch: ConfigPatch, expectedConfigHash: string) {
-  const allowed = ['scopes', 'hooks', 'daemon', 'extraction', 'ui', 'integration', 'projection'] as const
+  const allowed = ['scopes', 'hooks', 'daemon', 'extraction', 'ui', 'integration', 'projection', ...Object.keys(automationSettings)]
   const agentKeys = ['claude-code', 'gemini-cli', 'codex-cli'] as const
   if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some((key) => !allowed.includes(key as typeof allowed[number]))) throw Error('invalid structured config patch')
   const sectionObject = (value: unknown, section: string) => {
@@ -71,6 +73,13 @@ export function updateConfig(db: DB, patch: ConfigPatch, expectedConfigHash: str
   }
   const onlyKeys = (value: Record<string, unknown>, keys: readonly string[], section: string) => {
     if (Object.keys(value).some((key) => !keys.includes(key))) throw Error(`invalid ${section} config`)
+  }
+  const sections = Object.keys(automationSettings) as AutomationSection[]
+  for (const section of sections) {
+    if (patch[section] === undefined) continue
+    const value = sectionObject(patch[section], section)
+    onlyKeys(value, Object.keys(automationSettings[section].shape), section)
+    if (Object.values(value).includes(undefined)) throw Error(`invalid ${section} config`)
   }
   if (patch.scopes !== undefined) {
     const value = sectionObject(patch.scopes, 'scopes')
@@ -120,12 +129,16 @@ export function updateConfig(db: DB, patch: ConfigPatch, expectedConfigHash: str
   }
   if (patch.integration !== undefined) {
     const value = sectionObject(patch.integration, 'integration')
-    onlyKeys(value, ['instruction_mode', 'auto_register', 'auto_register_mode'], 'integration')
+    onlyKeys(value, ['instruction_mode', 'instruction_language', 'auto_register', 'auto_register_mode'], 'integration')
     if (value.instruction_mode !== undefined && value.instruction_mode !== 'global' && value.instruction_mode !== 'project') throw Error('invalid instruction mode')
+    if (value.instruction_language !== undefined && !instructionLanguages.some((lang) => lang === value.instruction_language)) throw Error('invalid instruction language')
     if (value.auto_register !== undefined && typeof value.auto_register !== 'boolean') throw Error('invalid auto-register setting')
     if (value.auto_register_mode !== undefined && value.auto_register_mode !== 'full' && value.auto_register_mode !== 'mcp-only') throw Error('invalid auto-register mode')
   }
   const apply = (config: Config) => {
+    for (const section of sections) Object.assign(config[section], patch[section])
+    if (patch.imports?.default_directory !== undefined)
+      config.imports.default_directory = importDirectory(patch.imports.default_directory)
     if (patch.scopes) Object.assign(config.scopes, patch.scopes)
     if (patch.projection) Object.assign(config.projection, patch.projection)
     if (patch.daemon) Object.assign(config.daemon, patch.daemon)
@@ -145,12 +158,23 @@ export function updateConfig(db: DB, patch: ConfigPatch, expectedConfigHash: str
       }
     }
   }
-  if (patch.integration?.instruction_mode !== undefined) {
-    const result = setInstructionMode(db, patch.integration.instruction_mode, expectedConfigHash, apply)
+  if (patch.integration?.instruction_mode !== undefined || patch.integration?.instruction_language !== undefined) {
+    const result = updateInstructionSettings(
+      db,
+      { mode: patch.integration.instruction_mode, language: patch.integration.instruction_language },
+      expectedConfigHash,
+      apply,
+    )
     sync(db)
     return { ...result, projectionConflicts: projectionConflicts(db) }
   }
   return changeDetailed(db, apply, expectedConfigHash)
+}
+
+export function syncAfterReview(db: DB) {
+  let projectionError: string | undefined
+  try { sync(db) } catch (error) { projectionError = redact(String(error)) }
+  return { projectionConflicts: projectionConflicts(db), projectionError }
 }
 
 export function projectionConflicts(db: DB) {

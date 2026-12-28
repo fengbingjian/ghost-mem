@@ -29,6 +29,10 @@ export function tokenizeForFtsIndex(text: string): string {
   return tokens(text, true).join(' ')
 }
 
+export function titleTokens(text: string): string[] {
+  return [...new Set(tokens(text, false).map((t) => t.toLowerCase()).filter((t) => [...t].length >= 2))]
+}
+
 export function buildFtsQuery(query: string): string {
   const unique = new Set(tokens(query, false))
   if (unique.size > 128)

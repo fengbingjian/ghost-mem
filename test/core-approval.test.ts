@@ -327,12 +327,52 @@ test('MCP tool schemas and instructions empower AI decisions with faithful-recor
         expect(properties[field]?.description).toMatch(/faithful|original meaning/i)
       }
     }
+    expect(instructions).toContain('Never create, edit, move, or delete files under .memory/ directly.')
+    expect(listed.tools.map((tool) => tool.name).sort()).toEqual(['memory_context', 'memory_read', 'memory_review', 'memory_save', 'memory_search', 'memory_update'])
     const search = listed.tools.find((item) => item.name === 'memory_search')!
+    expect(search.description).toContain('Search .memory/ locally first')
+    expect(search.description).toMatch(/episodic|past conversations/)
     expect(search.inputSchema.properties?.category).toMatchObject({
       enum: ['overview', 'architecture', 'conventions', 'operations', 'contracts', 'pitfalls', 'preferences'],
     })
     const save = listed.tools.find((item) => item.name === 'memory_save')!
     expect(save.description).toContain('overview, architecture, conventions, operations, contracts, pitfalls, preferences')
+    expect(save.description).toContain('Proactively save')
+    expect(save.description).toContain('similar_memories')
     expect(save.description).not.toContain('five core categories')
+  })
+}, 40_000)
+
+test('memory_save returns scoped, machine-isolated similar_memories hints when overlapping titles exist', async () => {
+  const { f } = setupProject()
+  await withMcp(f, async (client) => {
+    const first = await toolCall(client, 'memory_save', {
+      scope_type: 'project', tier: 'core', category: 'pitfalls',
+      title: 'Android emulator ADB port conflict',
+      content: 'Use port 5556 when 5554 is occupied by another emulator.',
+    })
+    expect(first.similar_memories).toBeUndefined()
+
+    const second = await toolCall(client, 'memory_save', {
+      scope_type: 'project', tier: 'core', category: 'pitfalls',
+      title: 'Android emulator ADB port workaround',
+      content: 'Restart adb server if the emulator port hangs.',
+    })
+    expect(second.similar_memories).toHaveLength(1)
+    expect(second.similar_memories[0]).toMatchObject({
+      id: first.id,
+      tier: 'core',
+      category: 'pitfalls',
+    })
+    expect(second.similar_memories[0].title).toContain('Android emulator ADB port conflict')
+    expect(second.similar_memories[0].title).toContain('<ghostmem_context readonly="true">')
+
+    // Unrelated title has no similar_memories noise.
+    const unrelated = await toolCall(client, 'memory_save', {
+      scope_type: 'project', tier: 'core', category: 'operations',
+      title: 'Weekly database vacuum schedule',
+      content: 'Run vacuum on Sunday night.',
+    })
+    expect(unrelated.similar_memories).toBeUndefined()
   })
 }, 40_000)

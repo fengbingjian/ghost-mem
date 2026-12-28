@@ -9,22 +9,23 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { configPath, prepareConfigEdit, snapshot, type Config, type ConfigSnapshot, type IntegrationMode } from './config.js'
+import { configPath, prepareConfigEdit, snapshot, type Config, type ConfigSnapshot, type InstructionLanguage, type IntegrationMode } from './config.js'
 import { openDB, type DB } from './db.js'
 import { loadMachine } from './machine.js'
 import { coordinated } from './lock.js'
 import { commitClientChanges, listClientBackups, readClientFile, restoreClientBackup, type FileChange } from './client-backups.js'
-import { globalInstructionsInstalled, inspectProjectAgentsMd, instructionSnippet, planGlobalInstructions, planProjectInstructions, projectInstructionPaths, projectInstructionToggles, selectProjectBindings, type BindingToggle } from './client-instructions.js'
+import { globalInstructionsInstalled, inspectProjectAgentsMd, instructionSnippet, instructionSnippetFor, planGlobalInstructions, planProjectInstructions, projectInstructionPaths, projectInstructionToggles, selectProjectBindings, type BindingToggle } from './client-instructions.js'
 import { hash } from './util.js'
 import { recoverPendingImport } from './bundle/recovery.js'
 
-export { inspectProjectAgentsMd, instructionSnippet, listClientBackups }
+export { inspectProjectAgentsMd, instructionSnippet, instructionSnippetFor, listClientBackups }
 
 const defaultAgents = ['claude-code', 'gemini-cli', 'codex-cli'] as const
 const allAgents = [
   ...defaultAgents,
   'opencode',
   'pi',
+  'zcode',
   'antigravity',
   'cursor',
   'vscode',
@@ -54,6 +55,7 @@ const jsonMcpKeys = {
   'mcp-servers': 'mcpServers',
   opencode: 'mcp',
   vscode: 'servers',
+  zcode: 'mcp',
 } as const
 type JsonMcpFormat = keyof typeof jsonMcpKeys
 type ClientConfig = {
@@ -79,6 +81,7 @@ const aliases = new Map<string, Agent>([
   ['codex-cli', 'codex-cli'],
   ['opencode', 'opencode'],
   ['pi', 'pi'],
+  ['zcode', 'zcode'],
   ['agy', 'antigravity'],
   ['antigravity', 'antigravity'],
   ['cursor', 'cursor'],
@@ -103,7 +106,7 @@ function selectedAgents(raw: string | undefined): readonly Agent[] {
         const agent = aliases.get(name.trim().toLowerCase())
         if (!agent)
           throw Error(
-            'Unknown agent. Choose claude, gemini, codex, opencode, pi, agy, antigravity, cursor, vscode, claude-desktop, or all.',
+            'Unknown agent. Choose claude, gemini, codex, opencode, pi, zcode, agy, antigravity, cursor, vscode, claude-desktop, or all.',
           )
         return agent
       }),
@@ -159,7 +162,9 @@ function jsonMcpEntry({ command, args }: Command, format: JsonMcpFormat) {
     }
   }
   return {
-    ...(format === 'claude' || format === 'vscode' ? { type: 'stdio' } : {}),
+    ...(format === 'claude' || format === 'vscode' || format === 'zcode'
+      ? { type: 'stdio' }
+      : {}),
     command,
     args,
     env,
@@ -186,6 +191,30 @@ function setJsonMcp(
   format: JsonMcpFormat,
   warn: (message: string) => void,
 ) {
+  if (format === 'zcode') {
+    if (doc.mcp === undefined && !mcp) return
+    const container = doc.mcp === undefined ? {} : object(doc.mcp, 'mcp')
+    if (container.servers === undefined && !mcp) return
+    const servers =
+      container.servers === undefined
+        ? {}
+        : object(container.servers, 'mcp.servers')
+    const current = servers.ghostmem
+    const owned = ownsJsonMcp(current, format)
+    if (current !== undefined && !owned) {
+      if (mcp)
+        warn('GhostMem preserved an existing user-managed MCP entry named ghostmem.')
+      return
+    }
+    if (mcp) {
+      servers.ghostmem = jsonMcpEntry(mcp, format)
+      container.servers = servers
+      doc.mcp = container
+    } else if (owned) {
+      delete servers.ghostmem
+    }
+    return
+  }
   const key = jsonMcpKeys[format]
   if (doc[key] === undefined && !mcp) return
   const servers = doc[key] === undefined ? {} : object(doc[key], key)
@@ -501,7 +530,21 @@ function jsonHasGhostMemHook(path: string): boolean {
 }
 
 function jsonHasGhostMemMcp(path: string, format: JsonMcpFormat): boolean {
-  const entries = readJsonReadonly(path)?.[jsonMcpKeys[format]]
+  const doc = readJsonReadonly(path)
+  if (format === 'zcode') {
+    const mcp = doc?.mcp
+    const servers =
+      mcp && typeof mcp === 'object' && !Array.isArray(mcp)
+        ? (mcp as JsonMap).servers
+        : undefined
+    return (
+      !!servers &&
+      typeof servers === 'object' &&
+      !Array.isArray(servers) &&
+      Object.hasOwn(servers, 'ghostmem')
+    )
+  }
+  const entries = doc?.[jsonMcpKeys[format]]
   return (
     !!entries &&
     typeof entries === 'object' &&
@@ -540,6 +583,9 @@ function clientConfigs(): Record<Agent, ClientConfig> {
   )
   const piDir = resolve(
     process.env.PI_CODING_AGENT_DIR || join(userHome, '.pi', 'agent'),
+  )
+  const zcodeDir = resolve(
+    process.env.ZCODE_HOME || join(userHome, '.zcode'),
   )
   const agyDir = join(geminiDir, 'config')
   const cursorDir = join(userHome, '.cursor')
@@ -594,6 +640,15 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       mcpPath: join(piDir, 'mcp.json'),
       globalInstructionsPath: join(piDir, 'AGENTS.md'),
       format: 'mcp-servers',
+    },
+    zcode: {
+      name: 'ZCode',
+      alias: 'zcode',
+      binaries: ['zcode'],
+      configDir: zcodeDir,
+      mcpPath: join(zcodeDir, 'cli', 'config.json'),
+      globalInstructionsPath: join(zcodeDir, 'AGENTS.md'),
+      format: 'zcode',
     },
     antigravity: {
       name: 'Antigravity',
@@ -681,7 +736,9 @@ export function detectClients(): DetectedAgent[] {
       mcpSnippet:
         format === 'toml'
           ? { toml: tomlMcpBody(mcp) }
-          : { [jsonMcpKeys[format]]: { ghostmem: jsonMcpEntry(mcp, format) } },
+          : format === 'zcode'
+            ? { mcp: { servers: { ghostmem: jsonMcpEntry(mcp, format) } } }
+            : { [jsonMcpKeys[format]]: { ghostmem: jsonMcpEntry(mcp, format) } },
     }
   })
 }
@@ -700,6 +757,7 @@ function planClientChanges(opts: Options, snap: ConfigSnapshot | undefined, warn
   const { command: node, args: [cli] } = installedMcpCommand()
   const uninstall = opts.uninstall === true
   const mcp = uninstall ? undefined : { command: node, args: [cli, 'mcp'] }
+  const language = snap?.config.integration.instruction_language ?? 'en'
   const explicitMode = opts.instructions
   const mode = explicitMode ?? (uninstall ? 'none' : snap?.config.integration.instruction_mode ?? 'global')
   const projectMode = mode === 'project' || mode === 'both'
@@ -734,7 +792,7 @@ function planClientChanges(opts: Options, snap: ConfigSnapshot | undefined, warn
         if (shared) {
           warn(`Kept shared global instructions at ${globalInstructionsPath} for ${configs[shared].name}.`)
         } else {
-          changes.push(planGlobalInstructions(globalInstructionsPath, !uninstall, agent === 'vscode'))
+          changes.push(planGlobalInstructions(globalInstructionsPath, !uninstall, agent === 'vscode', language))
         }
       } else if (!globalInstructionsPath && !uninstall) {
         warn(`${configs[agent].name} uses the built-in MCP wake-up guidance. Project AGENTS.md is also available in project mode.`)
@@ -777,13 +835,21 @@ export function setupClients(opts: Options, snap?: ConfigSnapshot, db?: DB) {
   } finally { ownedDb?.close() }
 }
 
-export function setInstructionMode(db: DB, mode: IntegrationMode, expectedConfigHash?: string, apply?: (config: Config) => void) {
+export function updateInstructionSettings(
+  db: DB,
+  updates: { mode?: IntegrationMode; language?: InstructionLanguage },
+  expectedConfigHash?: string,
+  apply?: (config: Config) => void,
+) {
   return coordinated(() => {
     recoverPendingImport(db)
     const { snap, next, data } = prepareConfigEdit((config) => {
       apply?.(config)
-      config.integration.instruction_mode = mode
+      if (updates.mode !== undefined) config.integration.instruction_mode = updates.mode
+      if (updates.language !== undefined) config.integration.instruction_language = updates.language
     }, expectedConfigHash)
+    const mode = next.integration.instruction_mode
+    const language = next.integration.instruction_language
     const warnings: string[] = []
     const configs = clientConfigs()
     const paths = new Map<string, boolean>()
@@ -793,7 +859,7 @@ export function setInstructionMode(db: DB, mode: IntegrationMode, expectedConfig
         ? globalInstructionsInstalled(config.globalInstructionsPath) : isMcpInstalled(config)))
         paths.set(config.globalInstructionsPath, agent === 'vscode')
     }
-    const changes = [...paths].map(([path, vscode]) => planGlobalInstructions(path, mode === 'global', vscode))
+    const changes = [...paths].map(([path, vscode]) => planGlobalInstructions(path, mode === 'global', vscode, language))
     const target = { ...snap, config: next }
     changes.push(...planProjectInstructions(target, projectInstructionToggles(target, mode === 'project'),
       (message) => warnings.push(message), { db, machine: loadMachine() }, true))
@@ -803,8 +869,16 @@ export function setInstructionMode(db: DB, mode: IntegrationMode, expectedConfig
         throw Object.assign(Error('config conflict: edited externally'), { code: 'CONFLICT' })
       changes.push({ path: configPath, before, after: Buffer.from(data) })
     }
-    return { mode, ...commitClientChanges('mode', 'instructions', changes), configHash: snapshot().hash, warnings }
+    return { mode, language, ...commitClientChanges('mode', 'instructions', changes), configHash: snapshot().hash, warnings }
   })
+}
+
+export function setInstructionMode(db: DB, mode: IntegrationMode, expectedConfigHash?: string, apply?: (config: Config) => void) {
+  return updateInstructionSettings(db, { mode }, expectedConfigHash, apply)
+}
+
+export function setInstructionLanguage(db: DB, language: InstructionLanguage, expectedConfigHash?: string, apply?: (config: Config) => void) {
+  return updateInstructionSettings(db, { language }, expectedConfigHash, apply)
 }
 
 export function configureClientInstructions(agentId: Agent | 'project', opts: { globalEnabled?: boolean; projectBindings?: BindingToggle[] }, snap: ConfigSnapshot, db?: DB) {
@@ -816,7 +890,7 @@ export function configureClientInstructions(agentId: Agent | 'project', opts: { 
     if (opts.globalEnabled !== undefined) {
       const path = agentId === 'project' ? undefined : clientConfigs()[agentId].globalInstructionsPath
       if (!path) throw Error('This agent has no global instruction file. Use project AGENTS.md or the instruction snippet.')
-      changes.push(planGlobalInstructions(path, opts.globalEnabled, agentId === 'vscode'))
+      changes.push(planGlobalInstructions(path, opts.globalEnabled, agentId === 'vscode', current.config.integration.instruction_language))
     }
     return { ...commitClientChanges(agentId, 'instructions', changes), warnings }
   })

@@ -257,6 +257,127 @@ CREATE TABLE managed_git_excludes (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (common_git_dir, binding_id)
 );
+CREATE TABLE automation_runs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('import', 'maintenance')),
+  trigger TEXT NOT NULL CHECK(trigger IN ('manual', 'scheduled')),
+  status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'awaiting_review', 'applying', 'succeeded', 'canceled', 'failed', 'expired')),
+  machine_id TEXT NOT NULL REFERENCES machine_identities(id),
+  provider TEXT NOT NULL CHECK(provider IN ('pi', 'claude', 'codex', 'opencode', 'gemini')),
+  model TEXT NOT NULL DEFAULT '' CHECK(model = '' OR (length(model) <= 200 AND model NOT GLOB '*[^A-Za-z0-9._:/@#-]*' AND model NOT LIKE '-%')),
+  timeout_seconds INTEGER NOT NULL CHECK(timeout_seconds BETWEEN 30 AND 3600),
+  config_hash TEXT NOT NULL,
+  input_json TEXT NOT NULL DEFAULT '{}',
+  checkpoint_json TEXT NOT NULL DEFAULT '{}',
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  coverage_json TEXT NOT NULL DEFAULT '{}',
+  lease_owner TEXT,
+  lease_generation INTEGER NOT NULL DEFAULT 0 CHECK(lease_generation >= 0),
+  lease_until TEXT,
+  heartbeat_at TEXT,
+  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
+  error_code TEXT,
+  error_message TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  CHECK((lease_owner IS NULL) = (lease_until IS NULL))
+);
+CREATE INDEX idx_automation_runs_lease ON automation_runs(status, lease_until);
+CREATE INDEX idx_automation_runs_kind ON automation_runs(kind, created_at);
+
+CREATE TABLE import_sessions (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE REFERENCES automation_runs(id),
+  machine_id TEXT NOT NULL REFERENCES machine_identities(id),
+  target_scope_type TEXT NOT NULL CHECK(target_scope_type IN ('global', 'group', 'project', 'template')),
+  target_scope_id TEXT NOT NULL CHECK(length(target_scope_id) > 0),
+  target_locality TEXT NOT NULL CHECK(target_locality IN ('portable', 'machine')),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('directory', 'staging')),
+  source_root TEXT NOT NULL,
+  staging_id TEXT,
+  status TEXT NOT NULL CHECK(status IN ('draft', 'queued', 'scanning', 'review', 'applying', 'done', 'canceled', 'failed', 'expired')),
+  scan_manifest_json TEXT NOT NULL DEFAULT '{}',
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  cleaned_at TEXT,
+  CHECK((source_kind = 'staging') = (staging_id IS NOT NULL)),
+  CHECK(target_locality = 'portable' OR target_scope_type = 'project')
+);
+CREATE INDEX idx_import_sessions_status ON import_sessions(status, expires_at);
+
+CREATE TABLE import_proposals (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES import_sessions(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES automation_runs(id),
+  batch_key TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+  target_scope_type TEXT NOT NULL CHECK(target_scope_type IN ('global', 'group', 'project', 'template')),
+  target_scope_id TEXT NOT NULL CHECK(length(target_scope_id) > 0),
+  locality TEXT NOT NULL CHECK(locality IN ('portable', 'machine')),
+  category TEXT NOT NULL CHECK(category IN ('overview', 'architecture', 'conventions', 'operations', 'contracts', 'pitfalls', 'preferences')),
+  topic TEXT CHECK(topic IS NULL OR (length(trim(topic)) > 0 AND length(topic) <= 64)),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
+  similarity_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'ignored', 'applied', 'superseded', 'expired')),
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  memory_id TEXT REFERENCES memories(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id, batch_key, ordinal),
+  CHECK(locality = 'portable' OR target_scope_type = 'project')
+);
+CREATE INDEX idx_import_proposals_session ON import_proposals(session_id, status);
+
+CREATE TABLE maintenance_proposals (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES automation_runs(id),
+  kind TEXT NOT NULL CHECK(kind IN ('duplicate', 'taxonomy', 'conflict', 'stale')),
+  dedupe_key TEXT NOT NULL,
+  target_ids_json TEXT NOT NULL,
+  expected_versions_json TEXT NOT NULL,
+  action TEXT NOT NULL CHECK(length(action) > 0),
+  payload_json TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'ignored', 'applied', 'stale', 'superseded')),
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+  resolved_payload_json TEXT,
+  applied_memory_ids_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT,
+  UNIQUE(run_id, dedupe_key),
+  CHECK(json_valid(target_ids_json) AND json_type(target_ids_json) = 'array' AND json_array_length(target_ids_json) > 0),
+  CHECK(json_valid(expected_versions_json) AND json_type(expected_versions_json) = 'array' AND json_array_length(expected_versions_json) = json_array_length(target_ids_json)),
+  CHECK(json_valid(payload_json)),
+  CHECK(resolved_payload_json IS NULL OR json_valid(resolved_payload_json)),
+  CHECK(applied_memory_ids_json IS NULL OR (json_valid(applied_memory_ids_json) AND json_type(applied_memory_ids_json) = 'array'))
+);
+CREATE INDEX idx_maintenance_proposals_review ON maintenance_proposals(run_id, status, kind);
+
+CREATE TABLE automation_schedule (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  config_hash TEXT NOT NULL,
+  next_due_at TEXT,
+  last_run_id TEXT REFERENCES automation_runs(id)
+);
+
+CREATE TABLE maintenance_cursors (
+  scope_type TEXT NOT NULL CHECK(scope_type IN ('global', 'group', 'project', 'template')),
+  scope_id TEXT NOT NULL CHECK(length(scope_id) > 0),
+  after_updated_at TEXT NOT NULL,
+  after_id TEXT NOT NULL,
+  swept_at TEXT NOT NULL,
+  PRIMARY KEY(scope_type, scope_id)
+);
+
 CREATE INDEX idx_sessions_machine ON sessions(machine_id,project_id);
 CREATE INDEX idx_jobs_machine_poll ON jobs(machine_id,status,run_after,lease_until);
 INSERT INTO meta VALUES ('memory_revision','0'),('renderer_version','${rendererVersion}');

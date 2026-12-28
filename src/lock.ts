@@ -6,6 +6,11 @@ import { home } from './util.js'
 export type DB = DatabaseSync
 const budgets = new WeakMap<DB, number>()
 
+export function setBusyWait(db: DB, milliseconds: number) {
+  db.exec('PRAGMA busy_timeout=' + milliseconds)
+  budgets.set(db, milliseconds)
+}
+
 export function transaction<T>(db: DB, fn: () => T, kind = 'IMMEDIATE'): T {
   const budget = budgets.get(db) ?? 6000, until = Date.now() + budget
   for (;;) {

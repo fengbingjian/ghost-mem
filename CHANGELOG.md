@@ -8,7 +8,15 @@ Initial release of GhostMem `0.1.0`.
 - Seven exact core category IDs, optional topics and tags, and four built-in Chinese templates with live references from global, group and project scopes.
 - Project and group isolation, one-way read-only project links, and machine-local visibility for private notes, automatic summaries and transcripts.
 - Git-aware registration and worktree support, bounded Markdown projections, live injection, and recovery for interrupted file operations.
-- Six stdio MCP tools and setup for nine clients. Global and project instructions guide agents through recall and updates. `scopes.core_approval` governs both core saves and revisions.
+- Six stdio MCP tools and setup for ten clients (including ZCode). Global and project instructions guide agents through recall and updates. `scopes.core_approval` governs both core saves and revisions.
+- Bilingual system instructions share one source across global/project guidance and MCP initialization: read projected `.memory/` files locally first, never edit them directly, write through GhostMem MCP, and leave archival/deletion to the user.
+- Validated configuration sections for `background_agent`, `imports`, and `maintenance`, plus six SQLite schema-1 tables for automation runs, import sessions/proposals, maintenance proposals, schedules and cursors. Version-1 databases missing required tables are rejected.
+- Shared transactional core save, revision and archive primitives, and a five-provider read-only background AgentRunner foundation with isolated environments, fail-closed capability preflight, strict JSON contracts and process-group timeout/cancellation.
+- Bulk document import with managed staging, verified chunk uploads, pasted text, coverage reports, editable drafts and atomic human approval. Settings select the background CLI, model, timeout and default directory.
+- Background agents receive only allowlisted environment variables and must pass subcommand-specific safety checks. Directory imports exclude the GhostMem state tree.
+- The automation worker schedules scans independently of daemon lease renewal. Interrupted model calls count toward the budget and require a new scan to retry.
+- Maintenance preserves unresolved conflicts across scans and applies the same eligibility checks to the review list and batch approval.
+- Scheduled and manual memory maintenance with local duplicate detection, bounded semantic review, side-by-side conflict decisions, explicit archival and atomic batch approval for disjoint taxonomy suggestions.
 - Capture hooks, incremental transcript processing, local heuristic proposals, manual review, `ghostmem flush` and an optional background daemon.
 - A local Web dashboard with authenticated sessions, search testing, memory review, project and group management, agent setup and configurable policies.
 - Portable workspace transfer with `ghostmem export --all`, read-only import previews and explicit consent for new project links. Full same-machine backups include the database, configuration, machine identity and manifest.

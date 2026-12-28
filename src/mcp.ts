@@ -18,7 +18,7 @@ import { sync } from './projection.js'
 import { fence } from './security/fence.js'
 import { redact } from './security/redact.js'
 import { categoryIds } from './taxonomy.js'
-import { mcpInstructions } from './client-instructions.js'
+import { mcpInstructionsFor } from './client-instructions.js'
 import { assertImportReady } from './bundle/recovery.js'
 
 const cwd = z.string().min(1).optional()
@@ -29,9 +29,9 @@ const id = z.string().min(1)
 const limit = z.int().min(1).max(100).default(10)
 const category = id.describe(`Core knowledge type: ${categoryIds.join(', ')}. Use operations for procedures, commands, tools and environment setup.`)
 const topic = z.string().nullable().optional().describe('Leave topic empty by default. Reserve it for a lasting business domain, feature or subsystem (payment, auth, servers), never document types (decisions, rules, playbooks, project-map). Use tags for one-off labels. Max 64 chars. Use null to clear.')
-const faithful = 'Keep it concise and faithful to the user\'s exact meaning: record only what was actually stated or confirmed, without embellishing, padding, or inventing unstated rules. 简洁忠实保留原意，不要扩写、套话润色或脑补未提及的规则。'
+const faithful = 'Keep it concise and faithful to the user\'s exact meaning: record only what was actually stated or confirmed, without embellishing, padding, or inventing unstated rules.'
 const titleDescription = `Short title matching the user\'s original meaning. ${faithful}`
-const contentDescription = `Concise, faithful record of the stated fact or preference. Do not expand, speculate, or add unmentioned assumptions or extra rules (e.g. if the user says "我是个人开发者，主要开发 App", record just that without inventing workload or cost rules).`
+const contentDescription = `Concise, faithful record of the stated fact or preference. Do not expand, speculate, or add unmentioned assumptions or extra rules (e.g. if the user says "I am an independent developer mainly building apps", record just that without inventing workload or cost rules).`
 const summaryDescription = `Optional brief summary matching the original meaning; keep it short without repeating or expanding into unstated inferences.`
 const userConfirmed = z.boolean().optional().describe('Optional: set true when the user explicitly asked to remember or update this; set false if you want to mark it as unconfirmed/tentative.')
 const needsReview = z.boolean().optional().describe('Set true only when uncertain, speculative, or high-impact and you want human review before activation. Leave unset or false for clear, confirmed, or high-confidence memories.')
@@ -49,7 +49,7 @@ const definitions = {
   },
   memory_search: {
     description:
-      'Search active memories and optionally archived conversation turns with the transcript layer. Use the linked scope for direct read-only project references. Filter core memories by category or topic. Core results include their logical document_path when projected.',
+      'Search .memory/ locally first, starting with .memory/index.md. Use this tool for episodic memories, past conversations, mcp-only repositories and other unprojected content. Use the transcript layer for archived turns. Use the linked scope for direct read-only project references. Filter core memories by category or topic. Core results include their logical document_path when projected.',
     schema: z.strictObject({
       query: z.string(),
       cwd,
@@ -79,7 +79,7 @@ const definitions = {
   },
   memory_save: {
     description:
-      `Concise & faithful rule: preserve the user's exact meaning without embellishing or adding unstated inferences (简洁忠实保留用户原意，不扩写不脑补). You may freely choose scope_type (project/group/global), tier (core for durable important knowledge; episodic for temporary/session notes), category (${categoryIds.join(', ')}), topic, locality (portable/machine), confidence (0-1), and needs_review. Core approval follows memory_context.policies.core_approval; set needs_review: true (or confidence < 0.7) when uncertain and wanting human review.`,
+      `Proactively save durable rules, user corrections, architectural/contract decisions, non-obvious pitfalls, or key commands without waiting to be asked (search first and prefer memory_update if similar_memories already cover it; never save secrets, one-off debug logs, obvious code details, or volatile status). Concise & faithful rule: preserve the user's exact meaning without embellishing or adding unstated inferences. You may freely choose scope_type (project/group/global), tier (core for durable knowledge; episodic for temporary follow-ups/session notes), category (${categoryIds.join(', ')}), topic, locality (portable/machine), confidence (0-1), and needs_review. Core approval follows memory_context.policies.core_approval; set needs_review: true (or confidence < 0.7) for unconfirmed observed habits or uncertain writes.`,
     schema: z.strictObject({
       scope_type: scope,
       scope_id: id.optional(),
@@ -100,7 +100,7 @@ const definitions = {
   },
   memory_update: {
     description:
-      'Concise & faithful rule: preserve the user\'s exact meaning without embellishing or adding unstated inferences (简洁忠实保留用户原意，不扩写不脑补). Revise an active memory (including category- or topic-only updates). Core approval follows memory_context.policies.core_approval; set needs_review: true (or confidence < 0.7) when uncertain and wanting human review.',
+      'Concise & faithful rule: preserve the user\'s exact meaning without embellishing or adding unstated inferences. Revise an active memory (including category- or topic-only updates). Core approval follows memory_context.policies.core_approval; set needs_review: true (or confidence < 0.7) when uncertain and wanting human review.',
     schema: z.strictObject({
       id,
       cwd,
@@ -202,11 +202,13 @@ function fenceResult(value: unknown, untrusted = false): unknown {
 }
 
 export async function mcp(db: DB, boundary: AccessBoundary): Promise<void> {
+  let language: 'en' | 'zh' = 'en'
+  try { language = snapshot().config.integration.instruction_language } catch { /* default to en before bootstrap */ }
   const server = new Server(
     { name: 'ghostmem', version },
     {
       capabilities: { tools: {} },
-      instructions: mcpInstructions,
+      instructions: mcpInstructionsFor(language),
     },
   )
   server.onerror = (error) => console.error(`GhostMem MCP: ${message(error)}`)

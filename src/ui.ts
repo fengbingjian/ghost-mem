@@ -3,12 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { isIPv6 } from 'node:net'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { networkInterfaces } from 'node:os'
+import { homedir, networkInterfaces } from 'node:os'
 import { performance } from 'node:perf_hooks'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
-import { directLinkedProjects, effectiveTemplateIds, id as projectIdSchema, incomingLinkedProjects, snapshot } from './config.js'
+import { directLinkedProjects, effectiveTemplateIds, id as projectIdSchema, incomingLinkedProjects, instructionLanguages, snapshot } from './config.js'
 import { bootstrap, openDB, transaction, type DB } from './db.js'
 import { loadMachine, machineSnapshot, registerMachine, setMachineLabel } from './machine.js'
 import { call, buildFtsQuery, projectCoreStats } from './memory.js'
@@ -20,16 +20,21 @@ import { linkDetailed as link, unlinkBinding, groupDetailed as group, editProjec
 import { installPresets, templateDirectory } from './templates.js'
 import { WorkerRunner } from './worker.js'
 import { z } from 'zod'
-import { configureClientInstructions, detectClients, inspectClients, inspectProjectAgentsMd, instructionModes, instructionSnippet, isAgentId, listClientBackups, rollbackClientBackup, setInstructionMode, setupClients } from './init.js'
+import { configureClientInstructions, detectClients, inspectClients, inspectProjectAgentsMd, instructionModes, instructionSnippetFor, isAgentId, listClientBackups, rollbackClientBackup, setInstructionLanguage, setInstructionMode, setupClients } from './init.js'
 import { projectInstructionPreview } from './client-instructions.js'
 import { redact } from './security/redact.js'
 import { allowed, type ScopeContext } from './access.js'
 import type { ConfigSnapshot } from './config.js'
+import { importApi } from './import/api.js'
+import { detectAgents } from './automation/queue.js'
+import { maintenanceApi } from './maintenance/api.js'
+import { scheduleTick } from './automation/schedule.js'
 import { applyWorkspaceImport } from './bundle/apply.js'
 import { serializeWorkspace } from './bundle/export.js'
 import { planWorkspaceImportFromHome } from './bundle/plan.js'
 import { assertImportReady, configDigest } from './bundle/recovery.js'
 import { ImportConflictError } from './bundle/types.js'
+import { home } from './util.js'
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 const MAX_BODY = 1024 * 1024
@@ -189,6 +194,7 @@ const projectBindings = z.array(z.strictObject({ bindingId, enabled: z.boolean()
 const clientInstall = z.strictObject({ instructionsMode: z.enum(instructionModes).optional(),
   bindingIds: z.array(bindingId).optional(), experimentalHooks: z.boolean().optional() })
 const clientMode = z.strictObject({ mode: z.enum(['global', 'project']), expectedConfigHash: z.string() })
+const clientLanguage = z.strictObject({ language: z.enum(instructionLanguages), expectedConfigHash: z.string() })
 const clientUninstall = z.strictObject({ removeInstructions: z.boolean().optional() })
 const clientInstructions = z.strictObject({ globalEnabled: z.boolean().optional(), projectBindings: projectBindings.optional() })
 const projectInstructions = z.strictObject({ projectBindings })
@@ -200,7 +206,8 @@ const importBody = z.strictObject({
 })
 
 function clientState(snap: ConfigSnapshot) {
-  return { instructionMode: snap.config.integration.instruction_mode, configHash: snap.hash,
+  return { instructionMode: snap.config.integration.instruction_mode,
+    instructionLanguage: snap.config.integration.instruction_language, configHash: snap.hash,
     agents: detectClients(), projectAgentsMd: inspectProjectAgentsMd(snap), backups: listClientBackups() }
 }
 
@@ -240,7 +247,15 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
   const bindHost = lifecycle && /^\[.+\]$/.test(hostOption) ? hostOption.slice(1, -1) : hostOption
   const portInput = options.port ?? 37777
   if (!Number.isInteger(portInput) || portInput < 0 || portInput > 65535) throw Error('Invalid UI port')
-  const allowRoots = (options.allowRoots ?? []).map((root) => {
+  const defaultRoots = () => {
+    try {
+      const real = realpathSync(homedir())
+      return statSync(real).isDirectory() && real !== '/' ? [real] : []
+    } catch {
+      return []
+    }
+  }
+  const allowRoots = (options.allowRoots?.length ? options.allowRoots : defaultRoots()).map((root) => {
     const real = realpathSync(root)
     if (!statSync(real).isDirectory() || real === '/') throw Error(`Invalid allow-root: ${root}`)
     return real
@@ -305,8 +320,8 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
     return { sid, session }
   }
   function configOut(snap = snapshot()) {
-    const { scopes, integration, hooks, daemon, extraction, ui, projection } = snap.config
-    return { config: { scopes, integration, hooks, daemon, extraction, ui, projection }, configHash: snap.hash }
+    const { scopes, integration, hooks, daemon, extraction, ui, projection, background_agent, imports, maintenance } = snap.config
+    return { config: { scopes, integration, hooks, daemon, extraction, ui, projection, background_agent, imports, maintenance }, configHash: snap.hash }
   }
   async function api(req: IncomingMessage, url: URL, path: string, res: ServerResponse) {
     const method = req.method ?? 'GET'
@@ -366,6 +381,12 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       if (typeof body.path !== 'string' || typeof body.expectedConfigHash !== 'string') throw new HttpError(400, 'path and expectedConfigHash are required')
       if (body.projectionDir !== undefined || body.projection_dir !== undefined) throw new HttpError(400, 'projection_dir is fixed to .memory')
       const existing = snapshot().config.projects.flatMap((p) => p.bindings.flatMap((b) => { try { return [realpathSync(b.path)] } catch { return [] } }))
+      let ghostmemReal: string | undefined
+      try { ghostmemReal = realpathSync(home) } catch { /* ignore */ }
+      let targetReal: string | undefined
+      try { targetReal = realpathSync(resolve(body.path)) } catch { /* ignore */ }
+      if (ghostmemReal && targetReal && (targetReal === ghostmemReal || targetReal.startsWith(ghostmemReal + '/')))
+        throw new HttpError(400, 'cannot link GhostMem state directory')
       if (body.description !== undefined && typeof body.description !== 'string') throw new HttpError(400, 'description must be a string')
       const result = link(db, body.path, { project: typeof body.project === 'string' ? body.project : undefined, description: body.description, mode: body.mode === 'full' || body.mode === 'projection-only' || body.mode === 'mcp-only' ? body.mode : undefined, allowRoots: [...allowRoots, ...existing], expectedConfigHash: body.expectedConfigHash })
       return sendJson(res, 200, { committed: true, ...result, configHash: snapshot().hash })
@@ -687,13 +708,24 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
         try { return inspectClients({ agents: id }, snap, db) }
         catch { return [] } // A non-editable client config must not hide the detection list.
       })
-      return sendJson(res, 200, { ...state, clients, instructionSnippet, projectInstructionPreview: projectInstructionPreview(db, snap, machine) })
+      return sendJson(res, 200, { ...state, clients,
+        instructionSnippet: instructionSnippetFor(snap.config.integration.instruction_language),
+        projectInstructionPreview: projectInstructionPreview(db, snap, machine) })
     }
     if (path === '/api/clients/mode') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
       const { mode, expectedConfigHash } = clientBody(clientMode, await readJson(req))
       const result = setInstructionMode(db, mode, expectedConfigHash)
       return sendJson(res, 200, { committed: true, ...result, ...clientState(snapshot()) })
+    }
+    if (path === '/api/clients/language') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
+      const { language, expectedConfigHash } = clientBody(clientLanguage, await readJson(req))
+      const result = setInstructionLanguage(db, language, expectedConfigHash)
+      const latestSnap = snapshot()
+      return sendJson(res, 200, { committed: true, ...result, ...clientState(latestSnap),
+        instructionSnippet: instructionSnippetFor(latestSnap.config.integration.instruction_language),
+        projectInstructionPreview: projectInstructionPreview(db, latestSnap, machine) })
     }
     if (path === '/api/clients/rollback' || path === '/api/clients/project-instructions') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
@@ -730,6 +762,7 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       if (typeof body.expectedConfigHash !== 'string') throw new HttpError(400, 'expectedConfigHash is required')
       const { expectedConfigHash, ...patch } = body
       const result = updateConfig(db, patch, expectedConfigHash)
+      if (patch.maintenance) scheduleTick(db)
       return sendJson(res, 200, { committed: true, ...configOut(), projectionConflicts: result.projectionConflicts,
         ...('mode' in result ? { backupId: result.backupId, modifiedFiles: result.modifiedFiles, warnings: result.warnings } : {}) })
     }
@@ -741,6 +774,14 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       transaction(db, () => registerMachine(db, loadMachine()))
       sync(db)
       return sendJson(res, 200, { committed: true, machine: updated, projectionConflicts: projectionConflicts(db) })
+    }
+    if (path.startsWith('/api/maintenance/')) {
+      const body = mutation ? await readJson(req) : {}
+      return sendJson(res, 200, maintenanceApi(db, path, method, body, url.searchParams))
+    }
+    if (path.startsWith('/api/import/')) {
+      const body = mutation ? await readJson(req) : {}
+      return sendJson(res, 200, await importApi(db, path, method, body, allowRoots, url.searchParams))
     }
     if (path === '/api/import') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
@@ -772,7 +813,7 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       const url = new URL(target, reqOrigin), path = url.pathname
       if (path === '/api/health') return health(req, res)
       const mutation = req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE'
-      if ((mutation || (path === '/api/search-test' && req.headers.origin !== undefined)) && req.headers.origin !== reqOrigin)
+      if ((mutation || ((path === '/api/search-test' || path.startsWith('/api/maintenance/')) && req.headers.origin !== undefined)) && req.headers.origin !== reqOrigin)
         throw new HttpError(403, 'Invalid Origin')
       if (mutation && req.headers['content-type']?.trim().toLowerCase() !== 'application/json')
         throw new HttpError(415, 'Content-Type must be application/json')
@@ -838,6 +879,7 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       process.on('SIGTERM', shutdown)
       lifecycle?.ready({ instanceId, pid: process.pid, host: hostOption, port: actualPort, authDisabled: !authEnabled,
         allowRoots, urls, startedAt: new Date().toISOString() }, launchUrl)
+      if (process.env.NODE_ENV !== 'test') void detectAgents(snapshot()).catch(() => {})
       return launchUrl
     } catch (error) {
       await close()

@@ -18,7 +18,7 @@
 - **单项目隔离 + 多项目 Group 共享**：项目间默认严格隔离，前后端或微服务关联仓库可通过 Group 共享契约与术语；未注册的嵌套 Git 仓库与 submodule 不会越权继承父目录记忆，原生支持 Git worktree。
 - **真正安全的 Git 零侵入**：通过仓库本地 `.git/info/exclude`（根锚定规则、多 worktree 安全并集）与可选 `.ignore` / `.rgignore` 实现 `git status` 零污染，绝不覆盖或隐藏用户已有的本地文件。
 - **公共记忆模板**：可被全局、分组或项目实时引用的可复用 L1 记忆包（`ghostmem template ...`、`ghostmem add --template`）。内置 4 套中文预设（前端、后端、API 设计、通用工程与 Git），按分类或领域专题嵌入引用范围的文档，修改后同步投影、MCP 与 `inject`。
-- **多 Agent Hook + MCP 集成（9 类客户端）**。提供 6 个 stdio MCP 工具、连接级 `AccessBoundary` 权限隔离、轻量 Hook 捕获和带防注入围栏的 `SessionStart` 注入。支持 Claude Code、Gemini CLI、Codex CLI、OpenCode、Pi、Antigravity、Cursor、VS Code 和 Claude Desktop。
+- **多 Agent Hook + MCP 集成（10 类客户端）**。提供 6 个 stdio MCP 工具、连接级 `AccessBoundary` 权限隔离、轻量 Hook 捕获和带防注入围栏的 `SessionStart` 注入。支持 Claude Code、Gemini CLI、Codex CLI、OpenCode、Pi、ZCode、Antigravity、Cursor、VS Code 和 Claude Desktop。
 - **无 Daemon 同样完整可用**：提供可选轻量后台守护进程（`ghostmem daemon`），停止 Daemon 时 CLI、MCP、Hook 捕获与手动 `ghostmem flush` 全部正常工作。
 - **Portable + 本机记忆**：每条记忆将作用域与正交的 `portable` / `machine` locality 结合；独立加固的本地管理页面（`ghostmem ui`）将菜单划分为「概览 / 记忆中心 / 工作区 / 系统」，提供搜索测试、审核、项目、模板、记忆、对话归档与配置视图。
 
@@ -84,11 +84,42 @@ Coding Agent 接入后，首次在新 Git 仓库调用 GhostMem MCP 时会自动
 - **`projection-only`**：生成 `.memory/` 投影并维护本地 `info/exclude`，跳过搜索覆盖文件。
 - **`mcp-only`**：不在仓库内写入任何文件，仅通过 MCP 与 Hook 使用记忆。
 
-项目有 1–6 条可见核心记忆，且没有领域专题、分组、引用和当前机器的本机记忆时，完整正文可以收录在 `.memory/index.md`。文件须同时符合配置的索引预算以及 120 行、4000 字节的上限。空项目只生成空知识地图。
+### 索引模型与投影结构
 
-其他项目采用混合索引。知识地图优先保留外置文档入口和引用来源，再按当前项目偏好、其他项目文档、分组、单向引用的顺序内联短文档。多个引用来源轮流分配预算。每份内联文档只在 `index.md` 中保留完整正文，搜索、预览和草稿路径使用同一布局。核心摘要只取未内联条目。本机记忆和分组成员关系始终独立存放。
+GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后是按作用域拆分的 `.memory/` 只读文档；SQLite 仍是唯一真源，投影目录附带 `.memory/.manifest.json`（`version: 1`、`binding_id` 与各文件内容哈希）用于归属校验与对账。
 
-可在系统设置中调整策略，也可执行 `ghostmem config set projection.inline_doc_max_entries 3`。`projection` 下的四项均为整数。`index_max_lines` 为 40–500 行，默认 200。`index_max_bytes` 为 2048–32768 B，默认 12288 B。`inline_doc_max_entries` 为 0–20 条，默认 3。`inline_doc_max_bytes` 为 0–8192 B，默认 3072 B。任一内联上限设为 0 即关闭混合内联，保留小项目全紧凑模式。工作区导入沿用目标机器的策略。Hook 只提供便携记忆提示和索引入口，含安全包装最多 120 行、5700 B。
+```text
+.memory/
+├── index.md                         # L0：紧凑列表、混合知识地图或纯地图
+├── project/
+│   ├── preferences.md               # 七个分类各一份
+│   ├── overview.md | architecture.md | conventions.md | operations.md | contracts.md | pitfalls.md
+│   └── topics/<topic-slug>.md       # 领域专题文档
+├── groups/<group-slug>/
+│   ├── members.md                   # 分组成员、职责说明、仓库标识与本地绑定
+│   ├── <category>.md
+│   └── topics/<topic-slug>.md
+├── links/<name>-<hash>/             # 单向只读引用来源
+│   ├── <category>.md
+│   └── topics/<topic-slug>.md
+├── local/
+│   ├── project.md                   # 当前机器项目记忆（含获准读取的全局本机记忆）
+│   ├── groups/<group-slug>.md
+│   └── links/<name>-<hash>.md
+└── .manifest.json
+```
+
+只写出非空文档；每个已附加分组都会生成 `members.md`。主题与引用目录使用小写 ASCII slug；非 ASCII、冲突或保留名称的主题回落为 `topic-<哈希>`，引用目录名为规范化项目名加哈希前缀。本机记忆不会混入便携文档。引用目录只包含来源项目自身生效的便携核心记忆（单向一跳），不包含其分组、模板、会话或传递引用。
+
+**路由规则。** 每条生效核心记忆同时具有一个作用域和本机/便携属性。项目自有记忆进入 `project/`，分组作用域记忆进入 `groups/<slug>/`；便携记忆无 `topic` 时写入 `<scope>/<category>.md`，有 `topic` 时写入 `<scope>/topics/<slug>.md`。本机记忆统一聚合到对应作用域的 `local/` 单文件，文件内按分类或专题分组。被引用的公共模板嵌入引用它的作用域文档（分组引用优先于项目引用；全局模板仅在开启 `scopes.allow_global_read` 时适用）。全局便携核心条目在同一分类或专题文档中追加于项目条目之后，当前机器的全局本机条目写入 `local/project.md`。引用条目带只读标记与来源项目信息。
+
+**索引模式。** 投影会为 `index.md` 选择三种布局之一：
+
+- **紧凑（compact）**：项目有 1–6 条可见核心记忆，且没有领域专题、分组、引用和当前机器本机记忆时，所有条目直接渲染进 `index.md`，不生成伴随文档。结果须同时满足配置的索引预算与 120 行 / 4000 字节上限，否则退化为知识地图。空项目生成空知识地图。
+- **混合（hybrid）**：`index.md` 为知识地图，并内联若干短文档全文。候选文档须非本机记忆、非 `members.md`、条目数不超过 `inline_doc_max_entries`（默认 3），且渲染后不超过 `inline_doc_max_bytes`（默认 3072 B）。候选按当前项目 → 分组 → 引用分批处理；批内短文档优先、`project/preferences.md` 最前，多个引用来源轮流分配。选中文档整篇内联到 `index.md` 末尾的来源标题下，其条目只保留唯一规范路径 `index.md`（搜索、预览与草稿目标路径均一致）；未内联文档仍列入地图导航。
+- **分离（split）**：没有文档可内联或选择性内联被关闭（`inline_doc_max_entries: 0` 或 `inline_doc_max_bytes: 0`）时，`index.md` 仅作为外置文档的地图与导航入口。
+
+地图内容按以下顺序生成：文档导航列表（``- `路径` — 标题 · 条数``，含按剩余宽度分配的标题提示与省略提示）、已附加分组的 `## 分组成员关系`、`## 核心摘要`（最多 3 条未内联的便携非模板条目，按当前项目 → 获准全局 → 分组顺序并优先工作偏好）、`## 引用项目（单向只读）`（引用来源统计与轮流列出的引用文档），混合模式下最后追加 `## <来源> · 已内联全文`。所有行数与字节数均受 `projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）约束；工作区导入沿用目标机器的策略。Hook 注入不读取磁盘索引：`ghostmem inject` 实时渲染独立轻量视图，含安全包装最多 120 行 / 5700 B，包含项目名、指向 `.memory/index.md` 的提示、最多 3 条便携核心摘要、引用项目计数、各分组/项目分类计数与文档标题提示；`mcp-only` 模式改为输出 MCP 提示。
 
 遇到 Git 已跟踪路径、用户已有的未托管文件（包括未跟踪 `.ignore`）、符号链接或同仓库其他 worktree 冲突时，GhostMem 不会覆盖或隐藏用户文件，而是自动降级到更安全模式或中止发布并给出提示（可查看 `stderr` 与 `ghostmem status`）。请勿直接手工修改投影生成的 Markdown 文件；被修改的文件会被安全保留，移走后执行 `ghostmem sync` 即可恢复同步。
 
@@ -156,10 +187,10 @@ ghostmem template detach frontend --project payments
 
 运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
 
-1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，并按项目、获准读取的全局、所属分组顺序内嵌最多 6 条便携核心工作偏好。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式都会引导 Agent 开工前读取 `.memory/index.md`，按需查阅索引所列文档，并通过 MCP 检索和写入记忆。
+1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，并按项目、获准读取的全局、所属分组顺序内嵌最多 6 条便携核心工作偏好。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 优先把 `.memory/` 当本地文件阅读（从 `.memory/index.md` 开始），情景记忆、历史对话、未投影内容及所有新增与修订通过 GhostMem MCP 处理，严禁直接新增、修改、移动或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
-CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 9 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
+CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 10 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
 
 ```sh
 ghostmem config get integration.instruction_mode
@@ -180,6 +211,7 @@ ghostmem init --rollback <backupId>
 | **Codex CLI** | MCP TOML 配置和原生捕获 Hook（实验性），也支持手动 `ghostmem ingest` |
 | **OpenCode** | 写入 `opencode.json` 的 `mcp.<name>` 本地命令格式；全局指令文件 `~/.config/opencode/AGENTS.md`（已在本机 `opencode v2.6.0` 实测通过） |
 | **Pi** | 写入 `~/.pi/agent/mcp.json`（`mcpServers.<name>`）；全局指令文件 `~/.pi/agent/AGENTS.md`（支持 `PI_CODING_AGENT_DIR`） |
+| **ZCode** | 写入 `~/.zcode/cli/config.json`（`mcp.servers.<name>` `stdio` 格式）；全局指令文件 `~/.zcode/AGENTS.md`（支持 `ZCODE_HOME`） |
 | **Antigravity（`agy`）** | 写入 `~/.gemini/config/mcp_config.json` |
 | **Cursor** | 写入 `~/.cursor/mcp.json` |
 | **VS Code** | 写入 VS Code User `mcp.json`（`servers.<name>` 格式） |
@@ -244,7 +276,9 @@ ghostmem archive MEMORY_ID
 
 `~/.ghostmem/config.yaml` 是活动项目、目录绑定、Group 成员关系与策略配置的唯一真源，支持手工编辑或通过 `ghostmem config show` / `validate` / `get <key>` / `set <key> <value>` 管理。手工编辑配置对新请求立即生效；若 Daemon 未运行，请执行 `ghostmem sync` 清理或同步本地 `.memory/` 文件。`ghostmem inject` 始终实时查询当前有效配置与数据库，不信任可能过期的磁盘索引文件。
 
-使用 `ghostmem --version` 查看产品版本。SQLite 数据库要求 `user_version = 1` 和 `renderer_version = 1`。CLI 和 MCP 会拒绝版本不符的数据库，`ghostmem inject` 会静默跳过。
+使用 `ghostmem --version` 查看产品版本。SQLite 数据库要求 `user_version = 1`、`renderer_version = 1` 且具备全部 schema 1 必需表。CLI 和 MCP 会拒绝版本不符或缺表的数据库，`ghostmem inject` 会静默跳过。
+
+`background_agent` 校验提供方（`auto`、`pi`、`claude`、`codex`、`opencode`、`gemini`）、可选模型格式与 30–3600 秒超时。`imports.default_directory` 仅允许空值或真实存在的规范目录，且拒绝 `/` 与 `GHOSTMEM_HOME`。`maintenance` 校验间隔、作用域模式及存在且不重复的项目/分组 ID；相互约束的字段可用 `ghostmem config set maintenance '<JSON 对象>'` 原子更新。三段配置均可通过 `ghostmem config get <key>` 读取，并与 Web UI 共用同一校验 API。
 
 - `ghostmem doctor --rebuild`：重建两张 FTS5 索引并校验 SQLite 完整性。
 - `ghostmem backup [directory]` 创建完整同机备份，包含 `memory.db` 在线快照、`config.yaml`、`machine.json` 和 `manifest.json`（`version: 1`）。请妥善保管，待处理的 inbox 事件不在备份范围内。
@@ -310,18 +344,21 @@ ghostmem ui stop
 
 `ui start` 默认后台启动并返回 JSON。重复启动会返回当前状态和 `alreadyRunning: true`。开启认证时，从首次启动结果中的 `launch` 打开一次性地址。`ui status` 提供访问地址和日志路径，凭据仅随本次启动返回。`ui restart` 默认沿用当前监听地址、实际端口、认证设置和允许目录，显式传入的参数优先。可用 `--port 0` 重新选取临时端口，或用 `--auth` / `--no-auth` 更新认证设置。`ui start --foreground` 可在前台运行托管实例，直接执行 `ghostmem ui` 仍是独立的前台启动方式。
 
-页面左侧菜单按业务分组：顶部直达 **概览**；**记忆中心** 包含 **记忆库 / 搜索测试 / 待审核 / 公共模板 / 对话归档**；**工作区** 包含 **项目目录 / 项目分组**；**系统** 包含 **Agent 接入 / 系统设置**。顶部面包屑与页面空状态、引导跳转文案使用同一套名称。
+页面左侧菜单按业务分组：顶部直达 **概览**；**记忆中心** 包含 **记忆库 / 搜索测试 / 待审核 / 记忆整理 / 批量导入 / 公共模板 / 对话归档**；**工作区** 包含 **项目目录 / 项目分组**；**系统** 包含 **Agent 接入 / 系统设置**。顶部面包屑与页面空状态、引导跳转文案使用同一套名称。
 
 1. **概览**：daemon 状态、inbox 深度、项目/分组数量、待审核候选、可见记忆、任务与投影状态。
 2. **记忆中心 > 记忆库**：顶部一级来源分段切换 **全部 / 手动设置（用户主动设定）/ 程序添加（Agent MCP 写入与自动提取，仅限项目/分组作用域）**；作用域筛选覆盖 全部 / 全局 / 分组级 / 项目级（公共模板归属 **公共模板** 页，可在记忆库直接引用），并可叠加分类、领域专题、项目、层级、存储方式、状态与全文搜索。列表行与详情抽屉元数据展示来源标签（`manual` → 手动、`mcp` → MCP 写入、`heuristic` → 自动提取、`import` → 导入）；后端 `GET /api/memories?origin=manual|auto` 支撑该筛选，未知值返回 `400`。
 3. **记忆中心 > 搜索测试**。以所选项目的 MCP 视角或全部工作区管理视角运行只读 `memory_search`。可筛选层级、作用范围、分类和领域专题，选择正文或摘要，并查看 FTS 分词、耗时、投影路径和原始结果。会话检索仅在项目视角可用。
 4. **记忆中心 > 待审核**：查看与批准/拒绝候选，为新提案调整 `portable` / `machine`、目标级别、分类与领域专题，侧边栏保留未处理计数红点徽章。
-5. **记忆中心 > 公共模板**：导入 4 套内置预设、新建/编辑/删除模板、管理全局/分组/项目引用与模板核心记忆。
-6. **记忆中心 > 对话归档**：查看当前机器会话、去噪轮次与自动摘要；其他机器的会话与证据绝不会返回。
-7. **工作区 > 项目目录**：在允许根目录内链接/解绑目录、查看绑定与投影状态，并以文件树 + 阅读/Markdown 原文双视图预览聚合后的 `.memory/` 文档。 投影预览使用 `GET /api/projection-preview`。
-8. **工作区 > 项目分组**：创建/重命名/删除分组、管理成员项目与模板引用，并以文件树预览组内聚合文档。
-9. **系统 > Agent 接入**。选择告知方式，一键接入 9 类客户端，预览配置、控制 Hook 并回滚备份。
-10. **系统 > 系统设置**。编辑策略和机器标签，下载工作区便携包，预览并确认导入，或创建完整备份。`GET /api/export?scope=workspace` 下载 `ghostmem-workspace-v1.json`。
+5. **记忆中心 > 批量导入**。选择目标作用域，扫描默认目录、允许根内的其他目录或受管临时目录。可将文件拖入临时目录，也可在页面上传或粘贴文本。扫描会将脱敏片段发送给所选模型。查看覆盖报告与相似记忆，编辑草稿并确认入库后自动刷新投影。目录扫描会跳过 GhostMem 状态目录，包括其他会话的上传文件。临时目录保留 7 天。导入或整理时若模型调用中断，覆盖报告会标明批次，需手动发起新扫描才能重试。
+
+**记忆中心 > 记忆整理**。可立即整理，或由 daemon 按计划扫描全部作用域或指定项目和分组。精确重复在本地识别，语义检查将当前可见记忆的脱敏片段发给所选后台 Agent。冲突并排展示，需明确选择保留一侧、合并或忽略。未裁决的冲突会跨轮保留。只有在所有待审运行中，目标均无其他待审提案的分类优化才能批量批准。归档保留历史，批准后自动刷新投影。
+6. **记忆中心 > 公共模板**：导入 4 套内置预设、新建/编辑/删除模板、管理全局/分组/项目引用与模板核心记忆。
+7. **记忆中心 > 对话归档**：查看当前机器会话、去噪轮次与自动摘要；其他机器的会话与证据绝不会返回。
+8. **工作区 > 项目目录**：在允许根目录内链接/解绑目录、查看绑定与投影状态，并以文件树 + 阅读/Markdown 原文双视图预览聚合后的 `.memory/` 文档。 投影预览使用 `GET /api/projection-preview`。
+9. **工作区 > 项目分组**：创建/重命名/删除分组、管理成员项目与模板引用，并以文件树预览组内聚合文档。
+10. **系统 > Agent 接入**。选择告知方式，一键接入 10 类客户端，预览配置、控制 Hook 并回滚备份。
+11. **系统 > 系统设置**。配置后台执行 Agent、模型、超时和默认导入目录。编辑策略和机器标签，下载工作区便携包，预览并确认导入，或创建完整备份。`GET /api/export?scope=workspace` 下载 `ghostmem-workspace-v1.json`。
 
 **安全边界**：
 
