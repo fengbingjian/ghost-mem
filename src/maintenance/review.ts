@@ -90,16 +90,16 @@ function pending(db: DB, config: Config, metadataOnly = false) {
     const ids: string[] = JSON.parse(String(row.target_ids_json))
     const versions: number[] = JSON.parse(String(row.expected_versions_json))
     const targets = ids.map(id => read.get(id, ...visible.params) as MemoryRow)
-    const { _meta, ...payload }: ProposalPayload = JSON.parse(String(row.payload_json))
+    const { _meta, ...payload }: Partial<ProposalPayload> = JSON.parse(String(row.payload_json))
     const input: MaintenanceInput = JSON.parse(String(row.input_json))
-    const valid = targets.every((target, index) => target && target.status === 'active' && target.version === versions[index]
+    const valid = Boolean(_meta?.groupKey) && targets.every((target, index) => target && target.status === 'active' && target.version === versions[index]
       && !(target.tier === 'episodic' && payload.fields?.topic)
-      && groupKey(target) === _meta.groupKey && scopeExists(config, target)
+      && groupKey(target) === _meta!.groupKey && scopeExists(config, target)
       && input.scopes.some(scope => target.scope_type === scope.scope_type && target.scope_id === scope.scope_id))
     const displayAction = row.kind === 'conflict' ? 'conflict' : row.action === 'merge' || row.action === 'archive' ? row.action : 'update'
     return { id: String(row.id), version: Number(row.version), run_id: String(row.run_id), created_at: row.created_at, kind: row.kind,
       action: row.action, displayAction, rationale: row.rationale, payload, target_ids: ids, runSummary: row.runSummary,
-      expected_versions: versions, targets, ..._meta, valid }
+      expected_versions: versions, targets, ...(_meta ?? { refs: [], source: 'agent' as const, groupKey: '', order: 0, truncated: false, redacted: false }), valid }
   })
 }
 
