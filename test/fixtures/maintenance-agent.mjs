@@ -36,5 +36,5 @@ else {
   propose('archive', ['Old'])
   propose('update', ['Revise'], { fields: { content: 'Suggested' } })
   if (existsSync(log + '.operations')) operations.splice(0, operations.length, ...JSON.parse(readFileSync(log + '.operations', 'utf8')))
-  console.log(JSON.stringify({ schema: 'ghostmem.maintenance.v1', summary: '本组整理结果', operations }))
+  console.log(JSON.stringify({ schema: 'ghostmem.maintenance.v1', summary: existsSync(log + '.summary') ? readFileSync(log + '.summary', 'utf8') : '本组整理结果', operations }))
 }

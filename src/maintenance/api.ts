@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { cancelRunInTx } from '../automation/queue.js'
-import { activeRun, scheduleTick } from '../automation/schedule.js'
+import { activeRun, scheduleRun, type MaintenanceInput } from '../automation/schedule.js'
 import { snapshot } from '../config.js'
 import { wakeExecutor } from '../daemon.js'
 import { transaction, type DB } from '../db.js'
@@ -20,10 +20,14 @@ function runs(db: DB, id?: string) {
     ORDER BY created_at DESC,id DESC`)
     .all(machine, id ?? null, id ?? null, machine)
   const counts = reviewCounts(db, rows.map(row => String(row.id)))
-  return rows.map(({ progress_json, coverage_json, input_json, ...row }) => ({ ...row, status: String(row.status),
-    ...counts(String(row.id)),
-    scopes: JSON.parse(String(input_json)).scopes,
-    progress: JSON.parse(String(progress_json)), coverage: JSON.parse(String(coverage_json)) }))
+  return rows.map(({ progress_json, coverage_json, input_json, ...row }) => {
+    const input: MaintenanceInput = JSON.parse(String(input_json))
+    const lookup = input.repoLookup
+    const inspectRepository = row.trigger === 'manual' && lookup?.enabled === true && !!lookup.allowRoots?.length &&
+      input.scopes.some(scope => scope.scope_type === 'project' && !!lookup.fingerprints?.[scope.scope_id])
+    return { ...row, status: String(row.status), ...counts(String(row.id)), scopes: input.scopes, inspectRepository,
+      progress: JSON.parse(String(progress_json)), coverage: JSON.parse(String(coverage_json)) }
+  })
 }
 
 function detail(db: DB, id: string) {
@@ -32,7 +36,7 @@ function detail(db: DB, id: string) {
   return run
 }
 
-export function maintenanceApi(db: DB, path: string, method: string, body: unknown, params: URLSearchParams, advisory?: AdvisoryManager) {
+export function maintenanceApi(db: DB, path: string, method: string, body: unknown, params: URLSearchParams, advisory?: AdvisoryManager, roots: string[] = []) {
   if (method === 'GET') {
     if (path === base + '/status') {
       const snap = snapshot()
@@ -52,7 +56,8 @@ export function maintenanceApi(db: DB, path: string, method: string, body: unkno
   }
   if (method === 'POST') {
     if (path === base + '/run') {
-      const { expectedConfigHash, projectId } = z.strictObject({
+      const { expectedConfigHash, projectId, inspectRepository } = z.strictObject({
+        inspectRepository: z.boolean().default(true),
         expectedConfigHash: z.string().optional(),
         projectId: z.string().min(1).max(128).optional(),
       }).parse(body)
@@ -62,9 +67,9 @@ export function maintenanceApi(db: DB, path: string, method: string, body: unkno
         if (!exists) throw Object.assign(Error('Unknown project'), { code: 'BAD_REQUEST' })
         scopeOverride = [{ scope_type: 'project', scope_id: projectId }]
       }
-      const id = scheduleTick(db, true, expectedConfigHash, Date.now(), scopeOverride)!
+      const { id, reused } = scheduleRun(db, true, expectedConfigHash, Date.now(), scopeOverride, inspectRepository ? roots : undefined)!
       wakeExecutor()
-      return detail(db, id)
+      return { ...detail(db, id), reused }
     }
     const ignore = /^\/api\/maintenance\/runs\/([^/]+)\/ignore-all$/.exec(path)
     if (ignore) return ignoreAll(db, ignore[1], body)

@@ -14,6 +14,7 @@ const probeInFlight = new Map<string, Promise<ProviderStatus>>()
 export type Run = {
   id: string
   kind: 'import' | 'maintenance'
+  trigger: 'manual' | 'scheduled'
   machine_id: string
   provider: AgentProvider
   model: string

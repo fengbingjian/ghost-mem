@@ -5,7 +5,8 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { redact } from '../security/redact.js'
-import { adapterInvocation, adapters, defaultModel, isolatedEnvironment, macSandbox, requiredHelp, resolveAgentExecutable, supportsMode } from './adapters.js'
+import { adapterInvocation, adapters, claudeRepositoryFlags, defaultModel, executable as isExecutable, isolatedEnvironment,
+  macSandbox, requiredHelp, resolveAgentExecutable, supportsMode, supportsRepository } from './adapters.js'
 import { privateDirectory } from './private-directory.js'
 import { prepareSession } from './session.js'
 import { extractFinalText, parseAgentOutput } from './parse.js'
@@ -92,8 +93,14 @@ export function reapOrphanRuns(root: string) {
   }
 }
 
+function verifyExploreRepository(request: AgentRunRequest) {
+  if (request.verifyExploreRepository && !request.verifyExploreRepository())
+    throw new AgentError('repository_changed', 'Repository authorization changed before dispatch')
+}
+
 function snapshotRefs(request: AgentRunRequest) {
   const invalid = () => new AgentError('invalid_request', 'Invalid agent mode or snapshot files')
+  if (request.exploreRepository && request.mode !== 'explore-readonly') throw invalid()
   if (request.protocol === 'import') {
     if (request.mode !== 'stdin' || request.snapshotFiles !== undefined) throw invalid()
     return []
@@ -211,7 +218,7 @@ export class AgentRunner {
     return root
   }
 
-  private async preflight(provider: AgentProvider, executable: string, probeRoot: string, mode: AgentExecutionMode, signal?: AbortSignal, model = ''): Promise<string> {
+  private async preflight(provider: AgentProvider, executable: string, probeRoot: string, mode: AgentExecutionMode, signal?: AbortSignal, model = '') {
     prepareIsolation(probeRoot)
     const work = join(probeRoot, 'work')
     mkdirSync(work, { mode: 0o700 })
@@ -233,7 +240,7 @@ export class AgentRunner {
     const missing = flags.filter(flag => !tokens.has(flag))
     if (missing.length)
       throw new AgentError('unsafe_provider', provider + ' is missing required read-only flags: ' + missing.join(', '))
-    return version.trim().split(/\r?\n/)[0]
+    return { version: version.trim().split(/\r?\n/)[0], repository: provider !== 'claude' || claudeRepositoryFlags.every(flag => tokens.has(flag)) }
   }
 
   async capabilities(provider: AgentProvider, mode: AgentExecutionMode = 'stdin', model = ''): Promise<{ provider: AgentProvider; executable: string; version: string }> {
@@ -244,7 +251,7 @@ export class AgentRunner {
     const probeRoot = join(this.runsRoot(), '.probe-' + randomUUID())
     createOwnedDirectory(probeRoot)
     try {
-      return { provider, executable, version: await this.preflight(provider, executable, probeRoot, mode, undefined, model) }
+      return { provider, executable, version: (await this.preflight(provider, executable, probeRoot, mode, undefined, model)).version }
     }
     finally {
       privateDirectory(realpathSync(this.home), probeRoot, false)
@@ -299,7 +306,7 @@ export class AgentRunner {
       mkdirSync(work, { mode: 0o700 })
       prepareIsolation(runRoot)
       const candidates: AgentProvider[] = selection === 'auto' ? [...agentProviders] : [selection]
-      let selected: { provider: AgentProvider; executable: string; model: string; env: NodeJS.ProcessEnv } | undefined
+      let selected: { provider: AgentProvider; executable: string; model: string; env: NodeJS.ProcessEnv; repository: boolean } | undefined
       const failures: string[] = []
       for (const provider of candidates) {
         if (!supportsMode(provider, request.mode, this.platform)) continue
@@ -310,14 +317,15 @@ export class AgentRunner {
           const candidateModel = model || (repo ? defaultModel(provider, this.env) : '')
           const probeRoot = join(runRoot, 'preflight-' + randomUUID())
           createOwnedDirectory(probeRoot)
+          let capabilities
           try {
-            await this.preflight(provider, executable, probeRoot, request.mode, signal, candidateModel)
+            capabilities = await this.preflight(provider, executable, probeRoot, request.mode, signal, candidateModel)
           } finally {
             if (repo) privateDirectory(dirname(dirname(runRoot)), probeRoot, false, repo)
             removeWorkspace(probeRoot)
           }
           request.signal?.throwIfAborted()
-          selected = { provider, executable, model: candidateModel, env }
+          selected = { provider, executable, model: candidateModel, env, repository: capabilities.repository }
           break
         } catch (error) {
           if (request.signal?.aborted) throw new AgentError('canceled', 'Agent run was canceled')
@@ -334,14 +342,18 @@ export class AgentRunner {
       const native = repo ? prepareSession(provider, request.session!, runRoot, repo, this.home) : undefined
       if (native && request.session?.resume && (!actualModel || native.previousModel !== actualModel))
         throw new AgentError('invalid_session', 'Cannot verify the model of the previous session')
-      if (repo) {
+      const exploreRepository = selected.repository && request.exploreRepository && supportsRepository(provider, request.exploreRepository.path)
+        && (!request.verifyExploreRepository || request.verifyExploreRepository()) ? request.exploreRepository : undefined
+      if (repo || exploreRepository) {
         const tmp = join(runRoot, 'tmp')
         mkdirSync(tmp, { mode: 0o700 })
-        Object.assign(env, { TMPDIR: tmp, TMP: tmp, TEMP: tmp, PWD: repo, OPENCODE_DISABLE_PROJECT_CONFIG: 'true',
+        Object.assign(env, { TMPDIR: tmp, TMP: tmp, TEMP: tmp, PWD: repo ?? work, OPENCODE_DISABLE_PROJECT_CONFIG: repo ? 'true' : '1',
           OPENCODE_DISABLE_CLAUDE_CODE: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_FILEWATCHER: 'true',
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' })
       }
-      const invocation = adapterInvocation(provider, repo ? join(runRoot, 'prompt') : work, actualModel, request.prompt, this.env, request.mode, native?.invocation)
+      const prompt = exploreRepository ? request.repositoryPrompt ?? request.prompt : request.prompt
+      const invocation = adapterInvocation(provider, repo ? join(runRoot, 'prompt') : work, actualModel, prompt,
+        this.env, request.mode, native?.invocation, exploreRepository)
       for (const file of invocation.files) {
         const target = resolve(runRoot, file.relativePath)
         if (!target.startsWith(runRoot + sep)) throw new AgentError('invalid_request', 'Invalid adapter file path')
@@ -364,8 +376,9 @@ export class AgentRunner {
       request.signal?.throwIfAborted()
       const remaining = timeoutSignal ? deadline - Date.now() : timeoutMs
       if (remaining <= 0) throw new AgentError('timeout', 'Agent timed out before dispatch')
+      if (exploreRepository) verifyExploreRepository(request)
       request.beforeDispatch?.()
-      const result = await this.execute(provider, executable, invocation, repo ?? work, env, runId, remaining, request, refs)
+      const result = await this.execute(provider, executable, invocation, repo ?? work, env, runId, remaining, request, refs, exploreRepository?.path)
       request.signal?.throwIfAborted()
       let nativeSessionId: string | undefined
       let effectiveModel: string | undefined
@@ -384,6 +397,7 @@ export class AgentRunner {
       }
       return {
         ...(native && { nativeSessionId, effectiveModel }),
+        ...(exploreRepository && { repoInspected: true }),
         provider, model: actualModel, protocol: request.protocol, exitCode: 0,
         result: result.result as AgentOutput<P>['result'], stderrTail: result.stderrTail,
       }
@@ -396,7 +410,7 @@ export class AgentRunner {
   private execute<P extends AgentProtocol>(
     provider: AgentProvider, executable: string,
     invocation: ReturnType<typeof adapterInvocation>, work: string,
-    env: NodeJS.ProcessEnv, _runId: string, timeoutMs: number, request: AgentRunRequest<P>, refs: string[],
+    env: NodeJS.ProcessEnv, _runId: string, timeoutMs: number, request: AgentRunRequest<P>, refs: string[], repositoryPath?: string,
   ): Promise<{ result: unknown; stderrTail: string; nativeSessionId?: string; effectiveModel?: string }> {
     return new Promise((resolveRun, reject) => {
       const limit = request.mode !== 'stdin' ? EXPLORE_LIMIT : STDOUT_LIMIT
@@ -405,9 +419,11 @@ export class AgentRunner {
       let termination: AgentError | undefined
       let killTimer: NodeJS.Timeout | undefined
       // Pi locks project settings even with --no-approve. Prevent temporary writes by the CLI itself.
-      const protect = request.mode === 'advisory-readonly' && this.platform === 'darwin'
-      const args = protect ? ['-p', '(version 1)(allow default)(deny file-write* (subpath ' + JSON.stringify(work) + '))',
+      const protectedPath = request.mode === 'advisory-readonly' ? work : repositoryPath
+      const protect = protectedPath && this.platform === 'darwin' && (!repositoryPath || isExecutable(macSandbox))
+      const args = protect ? ['-p', '(version 1)(allow default)(deny file-write* (subpath ' + JSON.stringify(protectedPath) + '))',
         executable, ...invocation.args] : invocation.args
+      if (repositoryPath) verifyExploreRepository(request)
       const child = spawn(protect ? macSandbox : executable, args, {
         cwd: work, env, shell: false, detached: this.platform !== 'win32', windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -467,7 +483,7 @@ export class AgentRunner {
             throw new AgentError('stdout_limit', 'Final agent output exceeds 512 KiB')
           const result = request.protocol === 'import' ? parseAgentOutput('import', text, request.context)
             : request.protocol === 'advisory' ? parseAgentOutput('advisory', text)
-              : parseAgentOutput('maintenance', text, { refs })
+              : parseAgentOutput('maintenance', text, { refs, repositoryPath, statePath: this.home, redactPaths: request.context?.redactPaths })
           finish(undefined, { result, stderrTail, ...metadata })
         } catch (error) {
           finish(error instanceof AgentError ? error : new AgentError('invalid_output', 'Invalid agent output', { cause: error }))

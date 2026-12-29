@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Manual project maintenance now checks potentially outdated or conflicting facts against a single authorized repository on demand. Disable lookup per run with `inspectRepository: false`. Scheduled maintenance stays snapshot-only. Proposals mask host paths and credentials, and review blocks redacted fields.
+
 Initial release of GhostMem `0.1.0`.
 
 - Local SQLite storage with WAL and FTS5, multilingual search, a compact project index, durable core memories, episodic notes, session summaries and redacted conversation archives.

@@ -1,9 +1,9 @@
 const replacement = '[REDACTED]'
 
 // Preserve the surrounding configuration syntax while masking credential values.
-const credentialName = String.raw`(?:[a-z\d]+[_-])*(?:api[_-]?key|secret(?:[_-]?(?:key|token))?|(?:access|auth|refresh|session)[_-]?token|token|pass(?:word|wd)|client[_-]?secret)`
+const credentialName = String.raw`(?:[a-z\d]+[_-])*(?:api[_-]?key|access[_-]?key[_-]?id|private[_-]?key|secret(?:[_-]?(?:access[_-]?key|key|token))?|(?:access|auth|refresh|session)[_-]?token|token|pass(?:word|wd)|client[_-]?secret)`
 const assignments = new RegExp(
-  String.raw`(\b${credentialName}["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s"'&;,<>\]}]+)`,
+  String.raw`(\b${credentialName}["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s"'&;,<>，。；、）】\]}]+)`,
   'giu',
 )
 const standaloneCredentials =

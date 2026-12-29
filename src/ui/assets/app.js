@@ -3478,11 +3478,17 @@ async function maintenancePage(route) {
   })
   const submit = async (path, body) => {
     const result = await write(base + '/' + path, 'POST', body)
-    writeToast(result, result.ignoredCount ? '已忽略 ' + result.ignoredCount + ' 条建议' : '已提交')
+    const label = result.reused ? '已有整理任务运行中（当前为' + (result.inspectRepository ? '只读查阅项目代码' : '仅快照整理') + '）'
+      : result.ignoredCount ? '已忽略 ' + result.ignoredCount + ' 条建议' : '已提交'
+    writeToast(result, label)
     reload()
   }
+  const inspectRepository = h('input', { type: 'checkbox', checked: status.active?.inspectRepository ?? true, disabled: !!status.active })
+  const lookup = h('label', { class: 'panel maintenance-focus-info' }, inspectRepository,
+    '手动整理时按需只读查阅项目源码。仅限唯一授权目录，相关片段可能发送给所选模型。')
   const start = (label, projectId) => button(label, event => runAction(event,
-    () => submit('run', { expectedConfigHash: status.configHash, projectId })), 'primary', 'refresh', { disabled: !!status.active })
+    () => submit('run', { expectedConfigHash: status.configHash, projectId, inspectRepository: inspectRepository.checked })),
+    'primary', 'refresh', { disabled: !!status.active })
   const header = pageHead('记忆整理', '导出脱敏快照供后台 Agent 自由探查，按操作清单人工确认后才生效。', [start('立即整理', focus?.id)])
   header.classList.add('maintenance-header')
   const banner = focus && h('section', { class: 'panel maintenance-focus' },
@@ -3528,7 +3534,7 @@ async function maintenancePage(route) {
     h('div', { class: 'maintenance-history-row' }, h('div', { class: 'maintenance-meta' }, dateLabel(run.created_at),
       badge(run.trigger === 'scheduled' ? '定时' : '手动'), h('span', { text: maintenanceReport(run) })),
     run.coverage.summary && h('p', { text: run.coverage.summary.slice(0, 180) }))))
-  return resultPage([header, h('div', { class: 'maintenance-page' }, banner, progress, policy, switcher, workbench, records)], focus?.name, () => {
+  return resultPage([header, h('div', { class: 'maintenance-page' }, banner, lookup, progress, policy, switcher, workbench, records)], focus?.name, () => {
     state.closeAdvisories = () => {
       panels.forEach(panel => panel.close())
       clearTimeout(timer)

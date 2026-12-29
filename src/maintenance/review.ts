@@ -117,8 +117,12 @@ function competingTargets(items: Proposal[]) {
   return (item: Proposal) => item.target_ids.some(id => (counts.get(id) ?? 0) > 1)
 }
 
+function hasRedaction(fields: unknown) {
+  return JSON.stringify(fields ?? {}).includes('[REDACTED]')
+}
+
 function safeBatchEligible(item: Proposal, competing: boolean) {
-  return item.valid && item.kind === 'taxonomy' && !competing && !item.truncated && !item.redacted &&
+  return item.valid && item.kind === 'taxonomy' && !competing && !item.truncated && !item.redacted && !hasRedaction(item.payload.fields) &&
     !(item.targets[0].tier === 'episodic' && item.payload.fields?.topic)
 }
 
@@ -162,15 +166,19 @@ export function validateDraft(item: Proposal, draft: unknown) {
 }
 
 function reviewedFields(item: Proposal, choice: Decision) {
-  if (choice.action === 'apply') return metadataFieldsSchema.parse(choice.fields ?? item.payload.fields)
+  if (choice.action === 'apply') {
+    const fields = metadataFieldsSchema.parse(choice.fields ?? item.payload.fields)
+    if (hasRedaction(fields)) throw Error('Redacted fields require a complete human edit')
+    return fields
+  }
   if (choice.action !== 'merge' && choice.action !== 'revise') return undefined
   if (choice.content !== undefined && choice.fields?.content !== undefined) throw Error('Ambiguous content')
   const edited = choice.content ?? choice.fields?.content
   if (choice.action === 'merge' && choice.keep_id !== item.payload.keep_id && !edited)
     throw Error('Changing the keeper requires explicit content')
   const fields = { ...item.payload.fields, ...choice.fields, ...(edited !== undefined && { content: edited }) }
-  if (fields.content !== undefined && (fields.content.includes('[REDACTED]') || (item.redacted && !edited)))
-    throw Error('Redacted content requires a complete human edit')
+  if (hasRedaction(fields) || (fields.content !== undefined && item.redacted && !edited))
+    throw Error('Redacted fields require a complete human edit')
   return choice.action === 'merge' ? mergeFieldsSchema.parse(fields) : revisionFieldsSchema.parse(fields)
 }
 

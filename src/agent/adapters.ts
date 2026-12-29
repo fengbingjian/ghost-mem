@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, extname, isAbsolute, join, resolve } from 'node:path'
-import { AgentError, type AgentExecutionMode, type AgentProvider, type AgentSession } from './types.js'
+import { AgentError, type AgentExecutionMode, type AgentProvider, type AgentSession, type ExplorationRepository } from './types.js'
 
 export type AdapterFile = { relativePath: string; content: string }
 export type AdapterInvocation = {
@@ -25,6 +25,11 @@ export const adapters: Record<AgentProvider, {
 }
 
 export const macSandbox = '/usr/bin/sandbox-exec'
+export const claudeRepositoryFlags = ['--add-dir', '--setting-sources', '--disable-slash-commands']
+
+export function supportsRepository(provider: AgentProvider, path: string) {
+  return provider !== 'opencode' || !/[?*\[\]{}!()@+|\\]/.test(path)
+}
 
 export function supportsMode(provider: AgentProvider, mode: AgentExecutionMode, platform = process.platform) {
   // Pi can migrate project commands and lock project settings before its tool allowlist takes effect.
@@ -94,12 +99,15 @@ export function defaultModel(provider: AgentProvider, source: NodeJS.ProcessEnv)
 }
 
 export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string, source?: NodeJS.ProcessEnv,
-  mode: AgentExecutionMode = 'stdin', session?: AgentSession): AdapterInvocation {
+  mode: AgentExecutionMode = 'stdin', session?: AgentSession, exploreRepository?: ExplorationRepository): AdapterInvocation {
+  const repoPath = mode === 'explore-readonly' && exploreRepository && supportsRepository(provider, exploreRepository.path)
+    ? exploreRepository.path : undefined
   const advisory = mode === 'advisory-readonly'
   const explore = mode !== 'stdin'
   if (advisory && (!session || (!session.id && (provider !== 'opencode' || session.resume))))
     throw new AgentError('invalid_request', 'Missing advisory session')
   const help = requiredHelp(provider, mode)
+  if (repoPath && provider === 'claude') help.push(...claudeRepositoryFlags)
   const modelArgs = model ? ['--model', model] : []
   const home = source?.HOME || source?.USERPROFILE || ''
   switch (provider) {
@@ -160,7 +168,9 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
       return {
         args: ['-p', '--output-format', 'json',
           ...(advisory ? ['--setting-sources', 'user', '--disable-slash-commands', session!.resume ? '--resume' : '--session-id', session!.id!]
-            : ['--no-session-persistence']), '--tools', explore ? 'Read,Glob,Grep' : '',
+            : ['--no-session-persistence']),
+          ...(repoPath ? ['--add-dir', repoPath, '--setting-sources', 'user', '--disable-slash-commands'] : []),
+          '--tools', explore ? 'Read,Glob,Grep' : '',
           ...(explore ? ['--allowedTools', 'Read', 'Glob', 'Grep'] : []), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...modelArgs],
         stdin: prompt, files, requiredHelp: help,
       }
@@ -198,7 +208,8 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
               mode: 'primary',
               tools: explore ? { '*': false, read: true, glob: true, grep: true, list: true } : { '*': false },
               permission: explore ? {
-                '*': 'deny', bash: 'deny', edit: 'deny', write: 'deny', task: 'deny', external_directory: 'deny',
+                '*': 'deny', bash: 'deny', edit: 'deny', write: 'deny', task: 'deny',
+                external_directory: repoPath ? { '*': 'deny', [repoPath]: 'allow', [repoPath + '/**']: 'allow' } : 'deny',
                 read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
               } : { '*': 'deny' },
             },
@@ -272,7 +283,7 @@ export function isolatedEnvironment(provider: AgentProvider, runRoot: string, so
   return env
 }
 
-function executable(path: string) {
+export function executable(path: string) {
   try {
     if (!statSync(path).isFile()) return false
     accessSync(path, constants.X_OK)

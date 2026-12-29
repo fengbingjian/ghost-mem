@@ -110,7 +110,11 @@ export type AgentProtocolOutput = {
 }
 export type AgentExecutionMode = 'stdin' | 'explore-readonly' | 'advisory-readonly'
 export type SnapshotFile = { relativePath: string; content: string }
+export type ExplorationRepository = { path: string; projectionDirs: string[] }
 export type AgentOutputContext = {
+  repositoryPath?: string
+  statePath?: string
+  redactPaths?: readonly string[]
   targets?: readonly AgentTarget[]
   refs?: readonly string[]
 }
@@ -129,6 +133,7 @@ export type AgentOutput<P extends AgentProtocol = AgentProtocol> = {
   result: AgentProtocolOutput[P]
   exitCode: 0
   stderrTail: string
+  repoInspected?: boolean
   nativeSessionId?: string
   effectiveModel?: string
 }
@@ -146,6 +151,9 @@ export type AgentRunRequest<P extends AgentProtocol = AgentProtocol> = {
   beforeSessionSave?: (result: AdvisoryOutput) => void
   stageSession?: (commit: () => () => void) => void
   context?: AgentOutputContext
+  exploreRepository?: ExplorationRepository
+  repositoryPrompt?: string
+  verifyExploreRepository?: () => boolean
   repoDir?: string
   session?: AgentSession
 } & (P extends 'import'

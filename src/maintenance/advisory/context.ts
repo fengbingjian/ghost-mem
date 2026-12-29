@@ -1,8 +1,6 @@
-import { realpathSync, statSync } from 'node:fs'
-import { sep } from 'node:path'
 import { effectiveTemplateIds, snapshot, type ConfigSnapshot } from '../../config.js'
 import type { DB } from '../../db.js'
-import { home } from '../../util.js'
+import { authorizedDirectory } from '../repository.js'
 import { loadValidProposal, type Proposal } from '../review.js'
 
 export class AdvisoryError extends Error {
@@ -20,13 +18,9 @@ export function bindings(snap: ConfigSnapshot, roots?: string[], item?: Proposal
     }
   })
   return projects.flatMap(project => project.bindings.flatMap(binding => {
-    try {
-      const path = realpathSync(binding.path)
-      const state = realpathSync(home)
-      if (!statSync(path).isDirectory() || path === state || state.startsWith(path + sep) || path.startsWith(state + sep)) return []
-      if (roots && !roots.some(root => path === root || path.startsWith(root + sep))) return []
-      return [{ bindingId: binding.id, projectId: project.id, projectName: project.name, path, projectionDir: binding.projection_dir, available: true }]
-    } catch { return [] }
+    const path = authorizedDirectory(binding.path, roots)
+    if (!path) return []
+    return [{ bindingId: binding.id, projectId: project.id, projectName: project.name, path, projectionDir: binding.projection_dir, available: true }]
   }))
 }
 

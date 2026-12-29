@@ -798,7 +798,7 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       }
       if (!authEnabled && method === 'POST' && body.advisoryRef !== undefined && /^\/api\/maintenance\/proposals\/[^/]+\/resolve$/.test(path))
         authenticate(req, true)
-      const result = maintenanceApi(db, path, method, body, url.searchParams, advisory)
+      const result = maintenanceApi(db, path, method, body, url.searchParams, advisory, allowRoots)
       if (mutation && /\/(?:resolve|ignore-all|batch-safe)$/.test(path)) advisory.reconcile()
       return sendJson(res, 200, result)
     }

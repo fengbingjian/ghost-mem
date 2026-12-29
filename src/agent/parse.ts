@@ -1,3 +1,6 @@
+import { homedir } from 'node:os'
+import { pathToFileURL } from 'node:url'
+import { home } from '../util.js'
 import { redact } from '../security/redact.js'
 import {
   AgentError, advisoryOutputSchema, agentFieldsSchema, importOutputSchema, maintenanceOutputSchema,
@@ -20,11 +23,41 @@ export function extractAgentJson(raw: string): unknown {
   }
 }
 
-function redactStrings(value: unknown): unknown {
-  if (typeof value === 'string') return redact(value)
-  if (Array.isArray(value)) return value.map(redactStrings)
+// A bare slash may begin a business route. Match only explicit filesystem roots and file URIs.
+const roots = 'Users|Volumes|home|private/(?:tmp|var)|tmp|var|etc|opt|root|Library|System|Applications|mnt|srv|proc|sys'
+const segment = String.raw`[^\s"'<>，。；、）】]`
+const spacedDirectory = String.raw`(?:(?:[ \t]+[\p{L}\d_.][\p{L}\d_.-]*){1,5}[\\/]` + segment + '+)?'
+const absolutePath = String.raw`/(?:${roots})(?=/|$|[\s"'<>，。；、）】:])(?:/${segment}*)?`
+const driveOrHome = String.raw`(?:[A-Za-z]:[\\/]|~/)${segment}+`
+const prefix = String.raw`(?:(?<![\w./])|(?<=(?:^|[\s"'=(,:])-[A-Za-z]))`
+const hostPath = new RegExp(String.raw`(?:file:///${segment}+|${prefix}(?:${absolutePath}|${driveOrHome}))${spacedDirectory}`, 'gu')
+
+function replaceRoot(text: string, rawRoot: string, repository: boolean) {
+  const root = rawRoot.replace(/\/+$/, '')
+  if (!root || root === '/') return text
+  const escape = (value: string) => value.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')
+  const paths = [pathToFileURL(root).href, 'file://' + root, root].map(escape).join('|')
+  const suffix = repository ? '/' : '(?:/' + segment + '*)?' + spacedDirectory
+  const boundary = '(?=$|[\\s"\'<>，。；、）】)\\]};:,.!?])'
+  const pattern = new RegExp(prefix + '(?:' + paths + ')(' + suffix + '|' + boundary + ')', 'gu')
+  return text.replace(pattern, (_, tail) => repository ? (tail ? '' : '.') : '[REDACTED]')
+}
+
+export function maintenanceText(value: string, repositoryPath?: string, statePath = home, redactPaths: readonly string[] = []) {
+  let text = redact(value)
+  const normalizedRepo = repositoryPath?.replace(/\/+$/, '')
+  if (normalizedRepo) text = replaceRoot(text, normalizedRepo, true)
+  const rootsToRedact = [...new Set([...redactPaths, statePath, homedir()].map(p => p.replace(/\/+$/, '')).filter(p => p && p !== '/' && p !== normalizedRepo))]
+    .sort((a, b) => b.length - a.length)
+  for (const root of rootsToRedact) text = replaceRoot(text, root, false)
+  return text.replace(hostPath, '[REDACTED]')
+}
+
+function redactStrings(value: unknown, clean = redact): unknown {
+  if (typeof value === 'string') return clean(value)
+  if (Array.isArray(value)) return value.map(item => redactStrings(item, clean))
   if (value && typeof value === 'object')
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item)]))
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item, clean)]))
   return value
 }
 
@@ -69,7 +102,7 @@ export function parseAgentOutput(
   const refs = new Set(context.refs)
   if (parsed.data.operations.some(operation => operation.targets.some(ref => !refs.has(ref))))
     throw new AgentError('invalid_target', 'Maintenance operation references a memory outside the snapshot')
-  const normalized = maintenanceOutputSchema.safeParse(redactStrings(parsed.data))
+  const normalized = maintenanceOutputSchema.safeParse(redactStrings(parsed.data, text => maintenanceText(text, context.repositoryPath, context.statePath, context.redactPaths)))
   if (!normalized.success) throw new AgentError('invalid_output', 'Invalid redacted maintenance proposal: ' + issues(normalized.error))
   return normalized.data
 }

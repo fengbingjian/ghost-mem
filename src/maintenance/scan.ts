@@ -1,7 +1,9 @@
 import { setImmediate as yieldLoop } from 'node:timers/promises'
-import { AgentError, AgentRunner, type MaintenanceOperation } from '../agent/index.js'
+import { AgentError, AgentRunner, maintenanceText, type MaintenanceOperation } from '../agent/index.js'
 import type { Execution } from '../automation/executor.js'
 import type { MaintenanceInput, Scope } from '../automation/schedule.js'
+import { snapshot as currentConfig } from '../config.js'
+import { configuredBindingPaths, projectRepository, repositoryFingerprint } from './repository.js'
 import type { DB } from '../db.js'
 import { visibleMemory } from '../locality.js'
 import type { MemoryRow } from '../memory.js'
@@ -151,8 +153,18 @@ function proposal(operation: MaintenanceOperation, targets: FrozenTarget[], sour
 }
 
 type GroupReport = {
+  repoInspected?: boolean
   groupKey: string; scope: Scope; total: number; bytes: number; exported: number; truncated: number; summary: string
   status: 'completed' | 'local_only' | 'scope_too_large' | 'budget_deferred' | 'agent_unavailable'
+}
+
+export function lookupRepository(run: Pick<Execution['run'], 'trigger'>, input: MaintenanceInput, scope: Scope) {
+  const lookup = input.repoLookup
+  if (run.trigger !== 'manual' || lookup?.enabled !== true || scope.scope_type !== 'project') return
+  const expected = lookup.fingerprints?.[scope.scope_id]
+  if (!expected || !lookup.allowRoots?.length) return
+  const repo = projectRepository(currentConfig(), scope.scope_id, lookup.allowRoots)
+  if (repo && repositoryFingerprint(repo) === expected) return repo
 }
 
 export async function scanMaintenance(db: DB, { run, signal, commit }: Execution) {
@@ -223,6 +235,8 @@ export async function scanMaintenance(db: DB, { run, signal, commit }: Execution
     }
     for (const list of scopes.values()) {
       const { scope_type, scope_id } = list[0].targets[0]
+      const repositoryPath = lookupRepository(run, input, { scope_type, scope_id })?.path
+      const redactPaths = configuredBindingPaths(currentConfig(), { scope_type, scope_id })
       const previous = cursors.get(scope_type, scope_id)
       const cursor: LocalCursor & { generated?: number } = { scope_type, scope_id, groupKey: '', after_id: String(previous?.after_id ?? ''),
         after_updated_at: String(previous?.after_updated_at ?? ''), swept_at: now(), localDeferred: 0, generated: 0 }
@@ -249,6 +263,7 @@ export async function scanMaintenance(db: DB, { run, signal, commit }: Execution
             if (target === keep) body = file.body
           }
           if (position % 16 === 0) await yieldLoop()
+          body = maintenanceText(body, repositoryPath, undefined, redactPaths)
           if (targets.some(target => target.truncated) || body.length > 50000) {
             progress.localSkipped++
             continue
@@ -331,7 +346,12 @@ export async function scanMaintenance(db: DB, { run, signal, commit }: Execution
       progress.batch = { number: progress.calls + 1, status: 'snapshot_ready', groupKey: group.key }
       persist()
     })
+    const exploreRepository = lookupRepository(run, input, report.scope)
+    const redactPaths = configuredBindingPaths(currentConfig(), report.scope)
     const result = await runner.run({ protocol: 'maintenance', mode: 'explore-readonly', snapshotFiles: snapshot.files,
+      context: { redactPaths },
+      exploreRepository, repositoryPrompt: exploreRepository && explorationPrompt(budget, exploreRepository),
+      verifyExploreRepository: () => Boolean(lookupRepository(run, input, report.scope)),
       provider: input.auto ? 'auto' : run.provider, model: run.model, prompt: explorationPrompt(budget),
       timeoutMs: Math.min(remainingTime(), run.timeout_seconds * 1000), signal,
       beforeDispatch: () => commit(() => {
@@ -371,6 +391,7 @@ export async function scanMaintenance(db: DB, { run, signal, commit }: Execution
         save(proposal(operation, selected, 'agent', progress.proposals + 1, snapshot.bodies))
       }
       progress.batch.status = 'completed'
+      report.repoInspected = result.repoInspected === true
       report.summary = result.result.summary
       report.exported = snapshot.bodies.size
       complete()
