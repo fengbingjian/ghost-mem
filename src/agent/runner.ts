@@ -108,8 +108,12 @@ export class AgentRunner {
     return root
   }
 
-  private async preflight(provider: AgentProvider, executable: string, work: string, signal?: AbortSignal): Promise<string> {
-    const env = isolatedEnvironment(provider, dirname(work), this.env, dirname(executable))
+  private async preflight(provider: AgentProvider, executable: string, probeRoot: string, signal?: AbortSignal): Promise<string> {
+    prepareIsolation(probeRoot)
+    const work = join(probeRoot, 'work')
+    mkdirSync(work, { mode: 0o700 })
+    chmodSync(work, 0o700)
+    const env = isolatedEnvironment(provider, probeRoot, this.env, dirname(executable))
     signal?.throwIfAborted()
     const adapter = adapters[provider]
     const [version, help] = await Promise.all([
@@ -131,11 +135,7 @@ export class AgentRunner {
     const probeRoot = join(this.runsRoot(), '.probe-' + randomUUID())
     mkdirSync(probeRoot, { mode: 0o700 })
     try {
-      prepareIsolation(probeRoot)
-      const work = join(probeRoot, 'work')
-      mkdirSync(work, { mode: 0o700 })
-      chmodSync(work, 0o700)
-      return { provider, executable, version: await this.preflight(provider, executable, work) }
+      return { provider, executable, version: await this.preflight(provider, executable, probeRoot) }
     }
     finally { rmSync(probeRoot, { recursive: true, force: true }) }
   }
@@ -180,7 +180,13 @@ export class AgentRunner {
         if (!executable) { failures.push(provider + ': not installed'); continue }
         try {
           const env = isolatedEnvironment(provider, runRoot, this.env, dirname(executable))
-          await this.preflight(provider, executable, work, request.signal)
+          const probeRoot = join(runRoot, 'preflight-' + randomUUID())
+          mkdirSync(probeRoot, { mode: 0o700 })
+          try {
+            await this.preflight(provider, executable, probeRoot, request.signal)
+          } finally {
+            rmSync(probeRoot, { recursive: true, force: true })
+          }
           request.signal?.throwIfAborted()
           selected = { provider, executable, model, env }
           break

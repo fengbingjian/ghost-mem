@@ -56,6 +56,9 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 if (args.at(-1) === '--help') {
+  if (scenario.preflightWritesAuth && process.env.PI_CODING_AGENT_DIR) {
+    fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), '{}');
+  }
   log({ kind: 'help', envGhost: ghostKeys() });
   const flags = scenario.helpFlags.filter((flag) => !(scenario.omitHelp || []).includes(flag));
   process.stdout.write('mock-cli help\\n' + flags.join(' ') + '\\n');
@@ -73,6 +76,7 @@ function main() {
     cwdEntries: fs.readdirSync(process.cwd()), envGhost: ghostKeys(),
     envSelected: Object.fromEntries(names.map((name) => [name, process.env[name] ?? null])), stdin: input,
     configs: {
+      piAuth: config(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json')),
       codex: config(path.join(process.env.CODEX_HOME, 'config.toml')),
       opencode: config(process.env.OPENCODE_CONFIG),
       gemini: config(path.join(process.env.HOME, '.gemini', 'settings.json')),
@@ -559,4 +563,16 @@ test('adapterInvocation stages only allowlisted auth and model files while exclu
   expect(openCfg.mcp).toEqual({})
   expect(openCfg.plugin).toEqual([])
   expect(openCfg.tools).toEqual({ '*': false })
+})
+
+test('preflight runs in its own disposable directory so CLI-generated stub auth files never collide with staged auth', async () => {
+  const f = fixture()
+  const piDir = join(f.hostHome, '.pi', 'agent')
+  mkdirSync(piDir, { recursive: true })
+  writeFileSync(join(piDir, 'auth.json'), '{"magpie":"real-token"}')
+  f.configure({ helpFlags: adapters.pi.requiredHelp, preflightWritesAuth: true })
+  const result = await f.runner(['pi'], { PI_CODING_AGENT_DIR: piDir }).run(request('pi', 'import', { runId: 'preflight-iso' }))
+  expect(result.exitCode).toBe(0)
+  const main = f.calls().find(call => call.kind === 'main')!
+  expect(main.configs.piAuth).toEqual({ content: '{"magpie":"real-token"}', mode: 0o600 })
 })

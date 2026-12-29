@@ -9,8 +9,8 @@ export type AgentProtocol = (typeof agentProtocols)[number]
 
 const categorySchema = z.enum(categoryIds as [Category, ...Category[]])
 const topicSchema = z.string().trim().max(64).refine((topic) => (
-  topic.length > 0 && !/[\p{Cc}\p{Cs}\p{Bidi_Control}/\\]|\.\./u.test(topic)
-), 'invalid topic').nullable()
+  topic.length === 0 || !/[\p{Cc}\p{Cs}\p{Bidi_Control}/\\]|\.\./u.test(topic)
+), 'invalid topic').nullable().transform((topic) => (topic === '' ? null : topic))
 const tagsSchema = z.array(z.string().trim().min(1).max(64)).max(32).default([])
 const fieldsShape = {
   category: categorySchema,
@@ -19,7 +19,7 @@ const fieldsShape = {
   summary: z.string().trim().max(2000).default(''),
   content: z.string().trim().min(1).max(50000),
   tags: tagsSchema,
-  confidence: z.number().min(0).max(1),
+  confidence: z.number().min(0).max(1).optional().default(0.8),
 }
 export const agentFieldsSchema = z.strictObject(fieldsShape)
 export type AgentFields = z.output<typeof agentFieldsSchema>
@@ -40,7 +40,7 @@ const importProposalSchema = z.strictObject({
 
 export const importOutputSchema = z.strictObject({
   schema: z.literal('ghostmem.import.v1'),
-  proposals: z.array(importProposalSchema).min(1).max(120),
+  proposals: z.array(importProposalSchema).max(120),
 })
 export type ImportProposal = z.output<typeof importOutputSchema>['proposals'][number]
 export type ImportOutput = z.output<typeof importOutputSchema>
@@ -64,9 +64,18 @@ const proposalBase = {
   expected_versions: z.array(z.int().positive()).min(1).max(8),
   rationale: z.string().trim().min(1).max(4000),
 }
+const duplicateFieldsSchema = z.strictObject({
+  content: fieldsShape.content,
+  title: fieldsShape.title.optional(),
+  summary: fieldsShape.summary.optional(),
+  category: categorySchema.optional(),
+  topic: topicSchema.optional(),
+  tags: tagsSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+})
 const duplicateProposal = z.strictObject({
   kind: z.literal('duplicate'), action: z.literal('merge'), ...proposalBase,
-  payload: z.strictObject({ keep_id: z.uuidv7(), fields: agentFieldsSchema }),
+  payload: z.strictObject({ keep_id: z.uuidv7(), fields: duplicateFieldsSchema }),
 })
 const taxonomyProposal = z.strictObject({
   kind: z.literal('taxonomy'), action: z.literal('reclassify'), ...proposalBase,
@@ -81,7 +90,7 @@ const conflictProposal = z.strictObject({
 })
 const staleArchiveProposal = z.strictObject({
   kind: z.literal('stale'), action: z.literal('archive'), ...proposalBase,
-  payload: z.strictObject({}),
+  payload: z.strictObject({}).optional().default({}),
 })
 const staleReviseProposal = z.strictObject({
   kind: z.literal('stale'), action: z.literal('revise'), ...proposalBase,
