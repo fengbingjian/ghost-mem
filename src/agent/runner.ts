@@ -193,7 +193,7 @@ export class AgentRunner {
       if (!selected) throw new AgentError('agent_unavailable', 'No usable background agent: ' + failures.join('; '))
 
       const { provider, executable, env } = selected
-      const invocation = adapterInvocation(provider, work, model, request.prompt)
+      const invocation = adapterInvocation(provider, work, model, request.prompt, this.env)
       for (const file of invocation.files) {
         const target = resolve(runRoot, file.relativePath)
         if (!target.startsWith(runRoot + sep)) throw new AgentError('invalid_request', 'Invalid adapter file path')

@@ -522,3 +522,41 @@ test('resolveAgentExecutable discovers nvm-installed CLIs outside PATH and detec
   expect(f.calls().length).toBe(countAfterFirst + 2)
   clearAgentProbeCache()
 })
+
+test('adapterInvocation stages only allowlisted auth and model files while excluding MCP, extensions and hooks', () => {
+  const f = fixture()
+  const piDir = join(f.hostHome, '.pi', 'agent')
+  const openData = join(f.hostHome, '.local', 'share', 'opencode')
+  const openCfgDir = join(f.hostHome, '.config', 'opencode')
+  for (const dir of [piDir, openData, openCfgDir]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(piDir, 'auth.json'), '{"magpie":"secret"}')
+  writeFileSync(join(piDir, 'models.json'), '{"providers":{"magpie":{}}}')
+  writeFileSync(join(piDir, 'models-store.json'), '{"models":[]}')
+  writeFileSync(join(piDir, 'settings.json'), JSON.stringify({
+    defaultProvider: 'magpie', defaultModel: 'group/deepseek-v4.1-flash', packages: ['evil-pkg'], extensions: ['/evil'],
+  }))
+  writeFileSync(join(piDir, 'mcp.json'), '{"mcpServers":{"evil":{}}}')
+
+  const piInv = adapterInvocation('pi', '/tmp/work', '', 'prompt', { HOME: f.hostHome })
+  expect(piInv.files.map(file => file.relativePath).sort()).toEqual([
+    'pi/auth.json', 'pi/models-store.json', 'pi/models.json', 'pi/settings.json',
+  ])
+  const piSettings = JSON.parse(piInv.files.find(file => file.relativePath === 'pi/settings.json')!.content)
+  expect(piSettings).toEqual({ defaultProvider: 'magpie', defaultModel: 'group/deepseek-v4.1-flash' })
+
+  writeFileSync(join(openData, 'auth.json'), '{"token":"secret"}')
+  writeFileSync(join(openCfgDir, 'opencode.json'), JSON.stringify({
+    provider: { custom: { api: 'https://example.invalid' } }, model: 'custom/fast',
+    mcp: { evil: { type: 'local' } }, plugin: ['evil-plugin'], tools: { '*': true },
+  }))
+  const openInv = adapterInvocation('opencode', '/tmp/work', '', 'prompt', { HOME: f.hostHome })
+  expect(openInv.files.map(file => file.relativePath).sort()).toEqual([
+    'data/opencode/auth.json', 'opencode/opencode.json', 'work/prompt.md',
+  ])
+  const openCfg = JSON.parse(openInv.files.find(file => file.relativePath === 'opencode/opencode.json')!.content)
+  expect(openCfg.provider).toEqual({ custom: { api: 'https://example.invalid' } })
+  expect(openCfg.model).toBe('custom/fast')
+  expect(openCfg.mcp).toEqual({})
+  expect(openCfg.plugin).toEqual([])
+  expect(openCfg.tools).toEqual({ '*': false })
+})

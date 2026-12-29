@@ -1,4 +1,4 @@
-import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs'
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, extname, isAbsolute, join, resolve } from 'node:path'
 import type { AgentProvider } from './types.js'
 
@@ -24,63 +24,147 @@ export const adapters: Record<AgentProvider, {
   gemini: { binary: 'gemini', helpArgs: ['--help'], requiredHelp: ['-p', '--output-format', '--approval-mode', 'plan'] },
 }
 
-export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string): AdapterInvocation {
+const MAX_AUTH_FILE_BYTES = 2 * 1024 * 1024
+
+function readSafeFile(path: string): string | undefined {
+  try {
+    const st = lstatSync(path)
+    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_AUTH_FILE_BYTES) return undefined
+    return readFileSync(path, 'utf8')
+  } catch { return undefined }
+}
+
+function readSafeJson(path: string): Record<string, unknown> | undefined {
+  const raw = readSafeFile(path)
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined
+  } catch { return undefined }
+}
+
+function pickKeys(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of keys) if (source[key] !== undefined) out[key] = source[key]
+  return out
+}
+
+function copyIfPresent(files: AdapterFile[], sourcePath: string, relativePath: string) {
+  const content = readSafeFile(sourcePath)
+  if (content !== undefined) files.push({ relativePath, content })
+}
+
+export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string, source?: NodeJS.ProcessEnv): AdapterInvocation {
   const modelArgs = model ? ['--model', model] : []
+  const home = source?.HOME || source?.USERPROFILE || ''
   switch (provider) {
-    case 'pi':
+    case 'pi': {
+      const files: AdapterFile[] = []
+      const dir = source?.PI_CODING_AGENT_DIR || (home ? join(home, '.pi', 'agent') : '')
+      if (dir) {
+        for (const name of ['auth.json', 'models.json', 'models-store.json'])
+          copyIfPresent(files, join(dir, name), 'pi/' + name)
+        const settings = readSafeJson(join(dir, 'settings.json'))
+        if (settings) {
+          const safe = pickKeys(settings, ['defaultProvider', 'defaultModel', 'defaultThinkingLevel', 'enabledModels'])
+          if (Object.keys(safe).length) files.push({ relativePath: 'pi/settings.json', content: JSON.stringify(safe) })
+        }
+      }
       return {
         args: ['--print', '--mode', 'json', ...PI_DENY, ...modelArgs],
-        stdin: prompt, files: [], requiredHelp: adapters.pi.requiredHelp,
+        stdin: prompt, files, requiredHelp: adapters.pi.requiredHelp,
       }
-    case 'claude':
+    }
+    case 'claude': {
+      const files: AdapterFile[] = []
+      const dir = source?.CLAUDE_CONFIG_DIR || (home ? join(home, '.claude') : '')
+      if (dir) {
+        copyIfPresent(files, join(dir, '.credentials.json'), 'claude/.credentials.json')
+        const settings = readSafeJson(join(dir, 'settings.json'))
+        if (settings) {
+          const safeEnv: Record<string, string> = {}
+          if (settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env)) {
+            for (const [key, value] of Object.entries(settings.env as Record<string, unknown>)) {
+              if (typeof value === 'string' && (providerKey.test(key) || cloudKeys.has(key) || /^ANTHROPIC_(?:MODEL|DEFAULT_[A-Z_]+_MODEL)$/.test(key)))
+                safeEnv[key] = value
+            }
+          }
+          const safe: Record<string, unknown> = {
+            ...(typeof settings.model === 'string' ? { model: settings.model } : {}),
+            ...(Object.keys(safeEnv).length ? { env: safeEnv } : {}),
+            hooks: {},
+            permissions: { allow: [], deny: ['*'] },
+          }
+          if (Object.keys(safeEnv).length || typeof settings.model === 'string')
+            files.push({ relativePath: 'claude/settings.json', content: JSON.stringify(safe) })
+        }
+      }
+      if (home) {
+        const rootCfg = readSafeJson(join(home, '.claude.json'))
+        if (rootCfg?.oauthAccount !== undefined)
+          files.push({ relativePath: 'home/.claude.json', content: JSON.stringify({ oauthAccount: rootCfg.oauthAccount }) })
+      }
       return {
         args: ['-p', '--output-format', 'json', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...modelArgs],
-        stdin: prompt, files: [], requiredHelp: adapters.claude.requiredHelp,
+        stdin: prompt, files, requiredHelp: adapters.claude.requiredHelp,
       }
-    case 'codex':
+    }
+    case 'codex': {
+      const files: AdapterFile[] = [{
+        relativePath: 'codex/config.toml',
+        content: '# Isolated GhostMem read-only execution environment\n[mcp_servers]\n[features]\ncodex_hooks = false\n',
+      }]
+      const dir = source?.CODEX_HOME || (home ? join(home, '.codex') : '')
+      if (dir) copyIfPresent(files, join(dir, 'auth.json'), 'codex/auth.json')
       return {
         args: ['exec', '-C', work, '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral', '--json', '--color', 'never', ...modelArgs, '-'],
-        stdin: prompt,
-        files: [{
-          relativePath: 'codex/config.toml',
-          content: '# Isolated GhostMem read-only execution environment\n[mcp_servers]\n[features]\ncodex_hooks = false\n',
-        }],
-        requiredHelp: adapters.codex.requiredHelp,
+        stdin: prompt, files, requiredHelp: adapters.codex.requiredHelp,
       }
-    case 'opencode':
+    }
+    case 'opencode': {
+      const files: AdapterFile[] = [{ relativePath: 'work/prompt.md', content: prompt }]
+      const dataBase = source?.XDG_DATA_HOME || (home ? join(home, '.local', 'share') : '')
+      if (dataBase) copyIfPresent(files, join(dataBase, 'opencode', 'auth.json'), 'data/opencode/auth.json')
+      const cfgPath = source?.OPENCODE_CONFIG || (home ? join(source?.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'opencode.json') : '')
+      const hostCfg = cfgPath ? readSafeJson(cfgPath) : undefined
+      const safeHost = hostCfg ? pickKeys(hostCfg, ['provider', 'model', 'small_model']) : {}
+      files.push({
+        relativePath: 'opencode/opencode.json',
+        content: JSON.stringify({
+          ...safeHost,
+          $schema: 'https://opencode.ai/config.json',
+          mcp: {},
+          plugin: [],
+          tools: { '*': false },
+          agent: {
+            'ghostmem-readonly': {
+              mode: 'primary',
+              tools: { '*': false },
+              permission: { '*': 'deny' },
+            },
+          },
+        }),
+      })
       return {
         args: ['run', '--standalone', '--format', 'json', '--agent', 'ghostmem-readonly', '--archived', ...modelArgs, '--file', join(work, 'prompt.md'), OPENCODE_PROMPT_MESSAGE],
-        stdin: '',
-        files: [
-          { relativePath: 'work/prompt.md', content: prompt },
-          {
-            relativePath: 'opencode/opencode.json',
-            content: JSON.stringify({
-              $schema: 'https://opencode.ai/config.json',
-              mcp: {},
-              tools: { '*': false },
-              agent: {
-                'ghostmem-readonly': {
-                  mode: 'primary',
-                  tools: { '*': false },
-                  permission: { '*': 'deny' },
-                },
-              },
-            }),
-          },
-        ],
-        requiredHelp: adapters.opencode.requiredHelp,
+        stdin: '', files, requiredHelp: adapters.opencode.requiredHelp,
       }
-    case 'gemini':
+    }
+    case 'gemini': {
+      const files: AdapterFile[] = [{
+        relativePath: 'home/.gemini/settings.json',
+        content: JSON.stringify({ mcpServers: {}, tools: { allowed: [], exclude: ['*'] } }),
+      }]
+      const dir = home ? join(home, '.gemini') : ''
+      if (dir) {
+        for (const name of ['oauth_creds.json', 'gemini-credentials.json', 'google_accounts.json', '.env'])
+          copyIfPresent(files, join(dir, name), 'home/.gemini/' + name)
+      }
       return {
         args: ['-p', '--output-format', 'json', '--approval-mode', 'plan', ...modelArgs],
-        stdin: prompt,
-        files: [{
-          relativePath: 'home/.gemini/settings.json',
-          content: JSON.stringify({ mcpServers: {}, tools: { allowed: [], exclude: ['*'] } }),
-        }],
-        requiredHelp: adapters.gemini.requiredHelp,
+        stdin: prompt, files, requiredHelp: adapters.gemini.requiredHelp,
       }
+    }
   }
 }
 
