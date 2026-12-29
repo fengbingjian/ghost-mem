@@ -61,6 +61,7 @@ test('daemon queues once, renews its lease while the CLI blocks, and cancellatio
     f.api('runs/' + id + '/cancel', {})
     await vi.waitFor(() => expect(f.detail(id).status).toBe('canceled'), wait)
     expect(() => process.kill(f.prompts()[0].pid, 0)).toThrow()
+    expect(existsSync(f.prompts()[0].cwd)).toBe(false)
     expect(f.proposals()).toEqual([])
   } finally {
     f.run('daemon','stop')
@@ -100,9 +101,8 @@ test('a due schedule under a memory write lock does not delay daemon lease renew
 
 test('a late generation cannot commit and a replacement executor never replays the dispatched batch', async () => {
   const f = await setup()
-  const first = f.save('Tax A')
-  f.db.prepare("UPDATE memories SET updated_at='2000-01-01' WHERE id=?").run(first.id)
-  f.save('Tax B', 'B', { locality: 'machine' })
+  f.save('Tax A', 'A', { locality: 'machine' })
+  f.save('Tax B', 'B')
   const id = f.tick()
   writeFileSync(f.log + '.pause-second', '')
   const task = f.execute()
@@ -151,7 +151,7 @@ test('all maintenance API routes inherit authenticated session, Host, Origin, CS
     headers['X-GhostMem-Session'] = auth.data.sessionProof
     headers['X-GhostMem-CSRF'] = auth.data.csrfToken
     const id = uuid()
-    for (const path of ['status', 'runs', 'runs/' + id, 'proposals', 'run', 'runs/' + id + '/cancel', 'proposals/' + id + '/resolve', 'proposals/batch-safe']) {
+    for (const path of ['status', 'runs', 'runs/' + id, 'proposals', 'run', 'runs/' + id + '/cancel', 'runs/' + id + '/ignore-all', 'proposals/' + id + '/resolve', 'proposals/batch-safe']) {
       const method = ['status','runs','runs/' + id,'proposals'].includes(path) ? 'GET' : 'POST'
       const endpoint = 'maintenance/' + path
       for (const [override, status] of [[{ Cookie: '' },401],[{ 'X-GhostMem-Session': '' },401],[{ Host: 'invalid.example' },403],[{ Origin: 'https://invalid.example' },403]] as const)
@@ -170,14 +170,134 @@ test('all maintenance API routes inherit authenticated session, Host, Origin, CS
     expect(items).toHaveLength(1)
     expect((await call('maintenance/proposals/batch-safe', 'POST', {}, { proposals: [{ id: items[0].id, expectedVersion: 1 }] })).status).toBe(200)
     expect((await call('maintenance/run', 'POST', {}, { projectId: uuid() })).status).toBe(400)
+    const group = f.group(f.db, 'create', 'Scheduled only', {})
+    f.updateConfig(f.db, { maintenance: { scope_mode: 'selected', project_ids: [], group_ids: [group.id] } }, f.snapshot().hash)
+    f.save('Old')
     const projectRun = await call('maintenance/run', 'POST', {}, { projectId: f.projectId })
     expect(projectRun.status).toBe(200)
     const storedInput = JSON.parse(String(f.db.prepare('SELECT input_json FROM automation_runs WHERE id=?').get(projectRun.data.id)!.input_json))
     expect(storedInput.scopes).toEqual([{ scope_type: 'project', scope_id: f.projectId }])
+    const base = 'maintenance/runs/' + projectRun.data.id
+    await vi.waitFor(async () => expect((await call(base, 'GET')).data.status).toBe('awaiting_review'), wait)
+    const current = (await call('maintenance/status', 'GET')).data.latest
+    expect(current).toMatchObject({ pendingCount: 1, scopes: storedInput.scopes,
+      coverage: { summary: expect.stringContaining('本组整理结果'), groupSummaries: [{ scope: storedInput.scopes[0] }] } })
+    const query = 'maintenance/proposals?runId=' + current.id + '&kind=stale'
+    const [item] = (await call(query, 'GET')).data.proposals
+    expect(item).toMatchObject({ displayAction: 'archive', runSummary: current.coverage.summary, source: 'agent' })
+    const body = { expectedRunVersion: current.version, expectedPendingCount: 1, expectedPendingDigest: current.pendingDigest }
+    expect(current).toMatchObject({ stalePendingCount: 0, pendingDigest: expect.stringMatching(/^[a-f0-9]{64}$/) })
+    f.db.prepare("UPDATE memories SET status='archived',version=version+1 WHERE title='Old'").run()
+    expect((await call(query, 'GET')).data.proposals).toEqual([])
+    expect((await call('maintenance/runs', 'GET')).data.runs[0]).toMatchObject({ stalePendingCount: 1, pendingDigest: current.pendingDigest })
+    expect((await call('maintenance/status', 'GET')).data.latest).toMatchObject({ stalePendingCount: 1, pendingDigest: current.pendingDigest })
+    expect((await call(base + '/ignore-all', 'POST', {}, { ...body, expectedPendingDigest: '0'.repeat(64) })).status).toBe(409)
+    expect((await call(base + '/ignore-all', 'POST', {}, { ...body, expectedRunVersion: 1 })).status).toBe(409)
+    expect((await call(base + '/ignore-all', 'POST', {}, body)).data.ignoredCount).toBe(1)
+    expect((await call(query, 'GET')).data.proposals).toEqual([])
   } finally {
     if (child.exitCode === null) {
       child.kill('SIGTERM')
       await new Promise(resolve => child.once('close', resolve))
     }
   }
+})
+
+test('20-call limit defers a whole group and the next run prioritizes it', async () => {
+  const f = await setup()
+  for (let i = 0; i < 21; i++) {
+    const group = f.group(f.db, 'create', 'Team ' + i, {})
+    f.save('Note ' + i, 'Body ' + i, { scope_type: 'group', scope_id: group.id })
+  }
+  const first = await f.scan()
+  const coverage = JSON.parse(String(first.coverage_json))
+  expect(coverage).toMatchObject({ calls: 20, processed: 20, remaining: 1, partial: true })
+  expect(coverage.groupSummaries[20].status).toBe('budget_deferred')
+  const second = await f.scan()
+  expect(JSON.parse(String(second.coverage_json)).groupSummaries[0].groupKey).toBe(coverage.groupSummaries[20].groupKey)
+  expect(f.prompts()[20].rows[0].ref).toBe('M021')
+})
+
+test('local proposals share the 100-operation budget and prevent an excessive model response', async () => {
+  const f = await setup()
+  f.save('First', 'Duplicate')
+  f.save('Second', 'Duplicate')
+  f.save('Third', 'Other')
+  f.db.prepare("UPDATE memories SET updated_at='2000-' || title").run()
+  const ops = Array.from({ length: 100 }, () => ({ action: 'archive', targets: ['M003'], reason: '过期' }))
+  writeFileSync(f.log + '.operations', JSON.stringify(ops))
+  expect(await f.scan()).toMatchObject({ status: 'failed', error_code: 'invalid_output' })
+  expect(f.proposals()).toEqual([])
+  expect(f.prompts()[0].prompt).toContain('最多 99 个操作')
+})
+
+test('a snapshot_ready checkpoint can be rebuilt only while frozen versions still match', async () => {
+  const f = await setup()
+  const saved = f.save('Tax A')
+  const run = await f.scan()
+  const checkpoint = JSON.parse(String(run.checkpoint_json))
+  const reset = () => {
+    f.db.prepare('DELETE FROM maintenance_proposals WHERE run_id=?').run(run.id)
+    f.db.prepare(`UPDATE automation_runs SET status='running',lease_owner='previous',lease_until='2000-01-01',checkpoint_json=? WHERE id=?`)
+      .run(JSON.stringify({ groups: checkpoint.groups, preprocessed: true, batch: { number: 1, status: 'snapshot_ready' } }), run.id)
+  }
+  reset()
+  await f.execute()
+  expect(f.detail(String(run.id)).status).toBe('awaiting_review')
+  expect(f.prompts()).toHaveLength(2)
+  reset()
+  f.db.prepare('UPDATE memories SET version=version+1 WHERE id=?').run(saved.id)
+  await f.execute()
+  expect(f.detail(String(run.id))).toMatchObject({ status: 'failed', error_code: 'invalid_target' })
+  expect(f.prompts()).toHaveLength(2)
+})
+
+test('local duplicate budget resumes after the last keeper, then finishes semantic exploration', async () => {
+  const f = await setup()
+  const order = f.db.prepare('UPDATE memories SET updated_at=? WHERE id=?')
+  for (let index = 0; index < 204; index++) {
+    const row = f.save('Note ' + index, 'Group ' + Math.floor(index / 2))
+    order.run(new Date(index * 1000).toISOString(), row.id)
+  }
+  const first = await f.scan()
+  const report = JSON.parse(String(first.coverage_json))
+  expect(report).toMatchObject({ proposals: 100, localDeferred: 2, calls: 0, partial: true })
+  const cursor = f.db.prepare('SELECT * FROM maintenance_cursors').get()!
+  expect(cursor).toMatchObject({ scope_id: f.projectId, after_id: f.proposals()[99].target_ids[0], after_updated_at: new Date(198000).toISOString() })
+  expect(report.localCursors[0]).toMatchObject({ ...cursor, localDeferred: 2 })
+  const summary = f.api('runs/' + first.id) as { pendingDigest: string }
+  f.api('runs/' + first.id + '/ignore-all', { expectedRunVersion: first.version, expectedPendingCount: 100, expectedPendingDigest: summary.pendingDigest })
+  const next = await f.scan()
+  expect(JSON.parse(String(next.coverage_json))).toMatchObject({ proposals: 2, calls: 1, localDeferred: 0, partial: false })
+  expect(f.proposals().map(item => item.refs)).toEqual([['M201','M202'],['M203','M204']])
+  expect(f.prompts()[0].rows).toHaveLength(102)
+  expect(f.db.prepare('SELECT * FROM maintenance_cursors').all()).toEqual([])
+})
+
+test('exact 100 local duplicates advance to semantic exploration and multi-scope rotation avoids starving later scopes', async () => {
+  const f = await setup()
+  const order = f.db.prepare('UPDATE memories SET updated_at=? WHERE id=?')
+  for (let index = 0; index < 200; index++) {
+    const row = f.save('Global dup ' + index, 'Global exact ' + Math.floor(index / 2), { scope_type: 'global', scope_id: 'global' })
+    order.run(new Date(index * 1000).toISOString(), row.id)
+  }
+  const uniqueGlobal = f.save('Unique global', 'Distinct global decision', { scope_type: 'global', scope_id: 'global' })
+  order.run(new Date(250_000).toISOString(), uniqueGlobal.id)
+  const p1 = f.save('Proj A', 'Project exact body')
+  const p2 = f.save('Proj B', 'Project exact body')
+  const p3 = f.save('Proj semantic', 'Distinct project decision')
+  order.run(new Date(260_000).toISOString(), p1.id)
+  order.run(new Date(261_000).toISOString(), p2.id)
+  order.run(new Date(262_000).toISOString(), p3.id)
+
+  const r1 = await f.scan()
+  expect(JSON.parse(String(r1.coverage_json))).toMatchObject({ proposals: 100, localDeferred: 1, calls: 0, partial: true })
+  const d1 = f.api('runs/' + r1.id) as { pendingDigest: string }
+  f.api('runs/' + r1.id + '/ignore-all', { expectedRunVersion: r1.version, expectedPendingCount: 100, expectedPendingDigest: d1.pendingDigest })
+
+  const r2 = await f.scan()
+  const c2 = JSON.parse(String(r2.coverage_json))
+  expect(c2).toMatchObject({ proposals: 1, localDeferred: 0, calls: 2, partial: false })
+  expect(f.prompts()).toHaveLength(2)
+  expect(f.db.prepare('SELECT * FROM maintenance_cursors').all()).toEqual([])
 })

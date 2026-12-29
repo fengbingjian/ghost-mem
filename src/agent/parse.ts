@@ -57,12 +57,9 @@ export function parseAgentOutput(
   }
   const parsed = maintenanceOutputSchema.safeParse(value)
   if (!parsed.success) throw new AgentError('invalid_output', 'Invalid maintenance proposal: ' + issues(parsed.error))
-  const memories = new Map((context.memories ?? []).map((memory) => [memory.id, memory.version]))
-  for (const proposal of parsed.data.proposals) {
-    if (proposal.target_ids.some((id, index) => memories.get(id) !== proposal.expected_versions[index])) {
-      throw new AgentError('invalid_target', 'Maintenance proposal references an unknown memory ID or mismatched version')
-    }
-  }
+  const refs = new Set(context.refs)
+  if (parsed.data.operations.some(operation => operation.targets.some(ref => !refs.has(ref))))
+    throw new AgentError('invalid_target', 'Maintenance operation references a memory outside the snapshot')
   const normalized = maintenanceOutputSchema.safeParse(redactStrings(parsed.data))
   if (!normalized.success) throw new AgentError('invalid_output', 'Invalid redacted maintenance proposal: ' + issues(normalized.error))
   return normalized.data
@@ -97,13 +94,16 @@ function unwrapProviderValue(provider: AgentProvider, value: unknown): string | 
     && value.item.type === 'agent_message' && typeof value.item.text === 'string') return value.item.text
   if (provider === 'codex' && record(value.msg) && value.msg.type === 'agent_message'
     && typeof value.msg.message === 'string') return value.msg.message
-  if (provider === 'opencode' && value.type === 'text' && record(value.part) && typeof value.part.text === 'string')
+  if (provider === 'opencode' && value.type === 'text' && record(value.part) && value.part.type === 'text' && typeof value.part.text === 'string')
     return value.part.text
   if (provider === 'opencode' && value.type === 'error' && value.error) reportedError(provider, value)
   if (provider === 'pi') {
-    if (value.type === 'message_end' && record(value.message) && value.message.role === 'assistant')
+    if (value.type === 'message_end' && record(value.message) && value.message.role === 'assistant') {
+      if (value.message.stopReason === 'toolUse' || (Array.isArray(value.message.content) &&
+        value.message.content.some(part => record(part) && ['toolCall', 'tool_use'].includes(String(part.type))))) return ''
       return textBlocks(value.message.content)
-    if (value.role === 'assistant') return textBlocks(value.content)
+    }
+    if (value.role === 'assistant' && value.stopReason !== 'toolUse') return textBlocks(value.content)
   }
   return undefined
 }
@@ -117,18 +117,22 @@ export function extractFinalText(provider: AgentProvider, stdout: string): strin
   catch {
     const lines = trimmed.split(/\r?\n/).filter((line) => line.trim())
     if (!lines.length || !lines.every((line) => line.trim().startsWith('{'))) return stdout
-    let events: unknown[]
-    try { events = lines.map((line) => JSON.parse(line) as unknown) }
-    catch { return stdout }
-    const chunks: string[] = []
-    for (const item of events) {
-      if (record(item) && (item.type === 'turn.failed' || item.type === 'error')) reportedError(provider, item)
+    let final = ''
+    for (const line of lines) {
+      let item: unknown
+      try { item = JSON.parse(line) }
+      catch { return stdout }
+      if (!record(item)) continue
+      if (item.type === 'turn.failed' || item.type === 'error') reportedError(provider, item)
+      if (provider === 'opencode' && ['step_start', 'tool_use', 'tool_result'].includes(String(item.type))) final = ''
+      if (provider === 'pi' && (item.type === 'tool_execution_start' || item.type === 'tool_execution_end' ||
+        (record(item.message) && item.message.role === 'toolResult'))) final = ''
+      if (provider === 'codex' && record(item.item) && item.item.type !== 'agent_message' && item.item.type !== 'reasoning') final = ''
       const extracted = unwrapProviderValue(provider, item)
-      if (extracted !== undefined) chunks.push(extracted)
+      if (extracted === undefined) continue
+      final = extracted
     }
-    if (!chunks.length) return stdout
-    if (provider === 'pi' || provider === 'codex') return chunks.at(-1)!
-    return chunks.join('')
+    return final
   }
   if (record(document) && typeof document.schema === 'string' && document.schema.startsWith('ghostmem.'))
     return stdout

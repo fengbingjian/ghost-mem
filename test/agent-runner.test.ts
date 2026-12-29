@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { afterEach, expect, test } from 'vitest'
@@ -12,10 +12,8 @@ import { defaultConfig } from '../src/config.js'
 
 const projectId = '01989a00-0000-7000-8000-000000000001'
 const forgedProjectId = '01989a00-0000-7000-8000-000000000002'
-const memoryId = '01989a00-0000-7000-8000-000000000003'
-const forgedMemoryId = '01989a00-0000-7000-8000-000000000004'
 const target = { scope_type: 'project', scope_id: projectId, locality: 'portable' } as const
-const context = { targets: [target], memories: [{ id: memoryId, version: 2 }] }
+const context = { targets: [target], refs: ['M001'] }
 const importResponse = {
   schema: 'ghostmem.import.v1',
   proposals: [{
@@ -25,10 +23,8 @@ const importResponse = {
 }
 const maintenanceResponse = {
   schema: 'ghostmem.maintenance.v1',
-  proposals: [{
-    kind: 'taxonomy', action: 'reclassify', dedupe_key: 'fixture-key', target_ids: [memoryId],
-    expected_versions: [2], payload: { category: 'architecture' }, rationale: 'Fixture rationale',
-  }],
+  summary: '整理结果',
+  operations: [{ action: 'update', targets: ['M001'], fields: { category: 'architecture' }, reason: '调整分类' }],
 }
 
 const cleanups: Array<() => void> = []
@@ -59,7 +55,7 @@ if (args.at(-1) === '--help') {
   if (scenario.preflightWritesAuth && process.env.PI_CODING_AGENT_DIR) {
     fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), '{}');
   }
-  log({ kind: 'help', envGhost: ghostKeys() });
+  log({ kind: 'help', envGhost: ghostKeys(), owner: config(path.join(process.cwd(), '..', '.owner.json')) });
   const flags = scenario.helpFlags.filter((flag) => !(scenario.omitHelp || []).includes(flag));
   process.stdout.write('mock-cli help\\n' + flags.join(' ') + '\\n');
   process.exit(scenario.helpExit ?? 0);
@@ -72,10 +68,12 @@ function main() {
   const names = ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
     'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'NODE_ENV', 'PATH'];
   const entry = {
+    owner: config(path.join(process.cwd(), '..', '.owner.json')),
     kind: 'main', cwd: process.cwd(), cwdMode: fs.statSync(process.cwd()).mode & 0o777,
     cwdEntries: fs.readdirSync(process.cwd()), envGhost: ghostKeys(),
     envSelected: Object.fromEntries(names.map((name) => [name, process.env[name] ?? null])), stdin: input,
     configs: {
+      claude: config(path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json')),
       piAuth: config(path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json')),
       codex: config(path.join(process.env.CODEX_HOME, 'config.toml')),
       opencode: config(process.env.OPENCODE_CONFIG),
@@ -187,7 +185,11 @@ function fixture() {
 
 function request(provider: AgentProvider | 'auto', protocol: AgentProtocol = 'import', overrides: Partial<AgentRunRequest> = {}): AgentRunRequest {
   return {
-    protocol, prompt: 'Produce the requested JSON for fixture notes.\n$(touch /tmp/ghostmem-should-not-exist) ; echo literal',
+    protocol, mode: protocol === 'import' ? 'stdin' : 'explore-readonly',
+    ...(protocol === 'maintenance' && { snapshotFiles: [
+      { relativePath: 'INDEX.md', content: 'M001' }, { relativePath: 'items/M001.md', content: 'example' },
+    ] }),
+    prompt: 'Produce the requested JSON for fixture notes.\n$(touch /tmp/ghostmem-should-not-exist) ; echo literal',
     provider, model: 'gpt:test@v1', timeoutMs: 10_000, context, ...overrides,
   } as AgentRunRequest
 }
@@ -364,9 +366,9 @@ test('strict output parsing accepts whole JSON or one JSON fence and rejects pro
   expect((direct.result as any).schema).toBe('ghostmem.import.v1')
   f.configure({ style: 'fenced' })
   expect(((await f.runner(['pi']).run(request('pi'))).result as any).proposals[0].title).toBe('Fixture title')
-  f.configure({ style: undefined, response: maintenanceResponse })
+  f.configure({ style: undefined, response: maintenanceResponse, helpFlags: [...adapters.pi.requiredHelp, '--tools'] })
   const maintenance = await f.runner(['pi']).run(request('pi', 'maintenance'))
-  expect((maintenance.result as any).proposals[0]).toMatchObject({ kind: 'taxonomy', action: 'reclassify' })
+  expect((maintenance.result as any).operations[0]).toMatchObject({ action: 'update', targets: ['M001'] })
 
   f.configure({ style: undefined, response: importResponse, prefix: 'Here is your JSON:', suffix: '' })
   await expect(f.runner(['pi']).run(request('pi'))).rejects.toMatchObject({ code: 'invalid_output' })
@@ -383,16 +385,15 @@ test('strict output parsing accepts whole JSON or one JSON fence and rejects pro
   await expect(f.runner(['pi']).run(request('pi'))).rejects.toMatchObject({ code: 'invalid_target' })
   f.configure({ response: { ...importResponse, proposals: [{ ...importResponse.proposals[0], locality: 'machine', scope_type: 'global', scope_id: 'global' }] } })
   await expect(f.runner(['pi']).run(request('pi'))).rejects.toMatchObject({ code: 'invalid_output' })
-  f.configure({ response: { ...maintenanceResponse, proposals: [{ ...maintenanceResponse.proposals[0], target_ids: [forgedMemoryId] }] } })
-  await expect(f.runner(['pi']).run(request('pi', 'maintenance'))).rejects.toMatchObject({ code: 'invalid_target' })
-  f.configure({ response: { ...maintenanceResponse, proposals: [{ ...maintenanceResponse.proposals[0], expected_versions: [3] }] } })
-  await expect(f.runner(['pi']).run(request('pi', 'maintenance'))).rejects.toMatchObject({ code: 'invalid_target' })
-  f.configure({ response: { ...maintenanceResponse, proposals: [{ ...maintenanceResponse.proposals[0], payload: { category: 'ops' } }] } })
-  await expect(f.runner(['pi']).run(request('pi', 'maintenance'))).rejects.toMatchObject({ code: 'invalid_output' })
-  f.configure({ response: { ...maintenanceResponse, proposals: [{ ...maintenanceResponse.proposals[0], payload: { category: 'architecture' }, extra: true }] } })
-  await expect(f.runner(['pi']).run(request('pi', 'maintenance'))).rejects.toMatchObject({ code: 'invalid_output' })
+  for (const [patch, code] of [
+    [{ targets: ['M002'] }, 'invalid_target'], [{ expected_versions: [3] }, 'invalid_output'],
+    [{ fields: { category: 'ops' } }, 'invalid_output'], [{ extra: true }, 'invalid_output'],
+  ] as const) {
+    f.configure({ response: { ...maintenanceResponse, operations: [{ ...maintenanceResponse.operations[0], ...patch }] } })
+    await expect(f.runner(['pi']).run(request('pi', 'maintenance'))).rejects.toMatchObject({ code })
+  }
   expect(() => parseAgentOutput('import', text, { targets: [] })).toThrowError(AgentError)
-  expect(() => parseAgentOutput('maintenance', JSON.stringify(maintenanceResponse), { memories: [] })).toThrowError(AgentError)
+  expect(() => parseAgentOutput('maintenance', JSON.stringify(maintenanceResponse), { refs: [] })).toThrowError(AgentError)
 })
 
 test('nonzero exits do not retry and stdout/stderr limits are enforced', async () => {
@@ -524,6 +525,12 @@ test('resolveAgentExecutable discovers nvm-installed CLIs outside PATH and detec
   const refreshed = await detectAgents(snap, { env, useCache: true, refresh: true })
   expect(refreshed.current).toBe('pi')
   expect(f.calls().length).toBe(countAfterFirst + 2)
+  const explore = await detectAgents(snap, { env, useCache: true, mode: 'explore-readonly' })
+  expect(explore.current).toBeNull()
+  expect(f.calls()).toHaveLength(countAfterFirst + 4)
+  f.configure({ helpFlags: [...adapters.pi.requiredHelp, '--tools'] })
+  chmodSync(v22Pi, 0o700)
+  expect((await detectAgents(snap, { env, useCache: true, mode: 'explore-readonly' })).current).toBe('pi')
   clearAgentProbeCache()
 })
 
@@ -575,4 +582,148 @@ test('preflight runs in its own disposable directory so CLI-generated stub auth 
   expect(result.exitCode).toBe(0)
   const main = f.calls().find(call => call.kind === 'main')!
   expect(main.configs.piAuth).toEqual({ content: '{"magpie":"real-token"}', mode: 0o600 })
+})
+
+test('exploration seals a private snapshot and selects the requested tools for each admitted CLI', async () => {
+  for (const provider of ['pi', 'claude', 'opencode'] as const) {
+    const f = fixture()
+    f.configure({ response: maintenanceResponse, helpFlags: [...adapters[provider].requiredHelp, 'json', '--tools', '--allowedTools', 'read-only', 'never'] })
+    const result = await f.runner([provider]).run(request(provider, 'maintenance'))
+    expect(result.result).toEqual(maintenanceResponse)
+    const call = f.calls().find(entry => entry.kind === 'main')!
+    expect(call.cwdMode).toBe(0o500)
+    expect(call.cwdEntries).toEqual(provider === 'opencode' ? ['INDEX.md', 'TASK.md', 'items'] : ['INDEX.md', 'items'])
+    expect(existsSync(call.cwd)).toBe(false)
+    if (provider === 'pi') {
+      expect(call.args).not.toContain('--no-tools')
+      expect(call.args).toContain('read,grep,find,ls')
+    }
+    if (provider === 'claude') {
+      expect(call.args).toContain('Read,Glob,Grep')
+      expect(call.args).toContain('--allowedTools')
+      const { permissions } = JSON.parse(call.configs.claude.content)
+      expect(permissions.allow).toEqual(['Read', 'Glob', 'Grep'])
+      expect(permissions.deny).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'Task']))
+    }
+    if (provider === 'opencode') {
+      expect(call.file).toMatchObject({ mode: 0o400, path: join(call.cwd, 'TASK.md') })
+      const config = JSON.parse(call.configs.opencode.content)
+      expect(config.tools).toBeUndefined()
+      expect(config.agent['ghostmem-readonly'].permission).toEqual({
+        '*': 'deny', bash: 'deny', edit: 'deny', write: 'deny', task: 'deny', external_directory: 'deny',
+        read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
+      })
+    }
+  }
+})
+
+test('mode mismatch, absent snapshot and unsafe paths fail before probing', async () => {
+  const f = fixture()
+  const runner = f.runner(['pi'])
+  const explore = request('pi', 'maintenance')
+  for (const invalid of [
+    { ...request('pi'), mode: 'explore-readonly' }, { ...explore, snapshotFiles: undefined },
+    ...['../auth.json', '/tmp/M001.md', 'items/../INDEX.md', 'items/M000.md', 'TASK.md'].map(relativePath => ({
+      ...explore, snapshotFiles: [...explore.snapshotFiles!, { relativePath, content: 'unsafe' }],
+    })),
+  ]) await expect(runner.run(invalid as AgentRunRequest)).rejects.toMatchObject({ code: 'invalid_request' })
+  expect(f.calls()).toEqual([])
+})
+
+test('large tool events are ignored and only the final OpenCode response is parsed and bounded', async () => {
+  const f = fixture()
+  const runner = f.runner(['opencode'])
+  const req = request('opencode', 'maintenance')
+  const text = (value: string) => ({ type: 'text', part: { type: 'text', text: value } })
+  const events = [text('中间说明'), { type: 'tool_use', part: { output: JSON.stringify(importResponse) + 'x'.repeat(3 * 1024 * 1024) } },
+    { type: 'step_start' }, text(JSON.stringify(maintenanceResponse)), { type: 'step_finish' }]
+  f.configure({ response: events.map(event => JSON.stringify(event)).join('\n') })
+  expect((await runner.run(req)).result).toEqual(maintenanceResponse)
+  f.configure({ response: [text(JSON.stringify(maintenanceResponse)), events[1]].map(event => JSON.stringify(event)).join('\n') })
+  await expect(runner.run(req)).rejects.toMatchObject({ code: 'invalid_output' })
+  f.configure({ response: text('x'.repeat(512 * 1024 + 1)) })
+  await expect(runner.run(req)).rejects.toMatchObject({ code: 'stdout_limit' })
+  expect(readdirSync(join(f.state, 'agent-runs'))).toEqual([])
+})
+
+test('maintenance protocol disallows extra keys, empty updates, invalid keepers and foreign evidence', () => {
+  const refs = ['M001','M002','M1000']
+  const parse = (operation: unknown) => parseAgentOutput('maintenance', JSON.stringify({ ...maintenanceResponse, operations: [operation] }), { refs })
+  const merge = { action: 'merge', targets: refs, keep: 'M001', fields: { content: '正文' }, reason: '合并' }
+  expect(parse(merge).operations).toEqual([merge])
+  for (const operation of [
+    { ...merge, keep: 'M003' }, { ...merge, targets: ['M001','M001'] }, { ...merge, fields: {} },
+    { ...merge, kind: 'duplicate' }, { ...merge, dedupe_key: 'fake' }, { ...merge, expected_versions: [1,1,1] },
+    { action: 'archive', targets: ['M001'], reason: '归档', fields: {} },
+    { action: 'update', targets: ['M001'], fields: {}, reason: '更新' },
+    { action: 'conflict', targets: refs.slice(0, 2), reason: '冲突', evidence: [{ ref: 'M1000', quote: '原文' }] },
+  ]) expect(() => parse(operation)).toThrowError(AgentError)
+})
+
+test.each(['codex', 'gemini'] as const)('%s is rejected before exploration probes and remains usable for import', async provider => {
+  const f = fixture()
+  const runner = f.runner([provider, 'opencode'])
+  await expect(runner.capabilities(provider, 'explore-readonly')).rejects.toMatchObject({ code: 'unsafe_provider' })
+  await expect(runner.run(request(provider, 'maintenance'))).rejects.toMatchObject({ code: 'unsafe_provider' })
+  expect(f.calls()).toEqual([])
+  expect((await runner.capabilities(provider, 'stdin')).provider).toBe(provider)
+  expect((await runner.run(request(provider))).provider).toBe(provider)
+  f.clearCalls()
+  f.configure({ response: maintenanceResponse })
+  expect((await runner.run(request('auto', 'maintenance'))).provider).toBe('opencode')
+  expect(f.calls().every(call => call.provider === 'opencode')).toBe(true)
+  const env = { HOME: f.hostHome, TMPDIR: f.root, PATH: '', NODE_ENV: 'test',
+    ['GHOSTMEM_AGENT_BIN_' + provider.toUpperCase()]: f.shims[provider] }
+  const snap = { path: '', hash: '', config: defaultConfig() }
+  const modes = await detectAgents(snap, { env, mode: 'explore-readonly' })
+  expect(modes.providers).toContainEqual({ provider, available: false, reason: 'unsafe_provider' })
+  expect((await detectAgents(snap, { env })).current).toBe(provider)
+})
+
+test('reaps only dead and expired ownerless workspaces without following directory or marker symlinks', async () => {
+  const f = fixture()
+  const root = join(f.state, 'agent-runs')
+  const outside = join(f.root, 'outside')
+  mkdirSync(outside)
+  writeFileSync(join(outside, 'keep'), 'private')
+  const make = (name: string, pid?: number) => {
+    const dir = join(root, name)
+    mkdirSync(join(dir, 'work', 'items'), { recursive: true })
+    if (pid) writeFileSync(join(dir, '.owner.json'), JSON.stringify({ pid, createdAt: Date.now() }), { mode: 0o600 })
+    writeFileSync(join(dir, 'auth.json'), 'fixture', { mode: 0o600 })
+    writeFileSync(join(dir, 'work', 'items', 'M001.md'), 'private', { mode: 0o400 })
+    symlinkSync(outside, join(dir, 'work', 'external'))
+    chmodSync(join(dir, 'work', 'items'), 0o500)
+    chmodSync(join(dir, 'work'), 0o500)
+    return dir
+  }
+  const dead = make('dead', 2147483647)
+  const probe = make('.probe-dead', 2147483647)
+  const live = make('live', process.pid)
+  const fresh = make('fresh')
+  const expired = make('expired')
+  utimesSync(expired, 1, 1)
+  const unrelated = join(root, 'unrelated-dir')
+  mkdirSync(unrelated, { recursive: true })
+  writeFileSync(join(unrelated, 'keep.txt'), 'user-file')
+  utimesSync(unrelated, 1, 1)
+  const ambiguous = make('ambiguous')
+  symlinkSync(join(dead, '.owner.json'), join(ambiguous, '.owner.json'))
+  symlinkSync(outside, join(root, 'linked'))
+  const runner = f.runner(['pi'])
+  await runner.capabilities('pi')
+  await runner.run(request('pi'))
+  for (const dir of [dead, probe, expired]) expect(existsSync(dir)).toBe(false)
+  expect(readFileSync(join(unrelated, 'keep.txt'), 'utf8')).toBe('user-file')
+  for (const dir of [live, fresh, ambiguous]) {
+    expect(readFileSync(join(dir, 'auth.json'), 'utf8')).toBe('fixture')
+    chmodSync(join(dir, 'work'), 0o700)
+    chmodSync(join(dir, 'work', 'items'), 0o700)
+  }
+  expect(readFileSync(join(outside, 'keep'), 'utf8')).toBe('private')
+  expect(statSync(outside).mode & 0o777).toBe(0o755)
+  for (const call of f.calls().filter(call => ['main', 'help'].includes(call.kind))) {
+    expect(call.owner.mode).toBe(0o600)
+    expect(JSON.parse(call.owner.content)).toMatchObject({ pid: process.pid, createdAt: expect.any(Number) })
+  }
 })

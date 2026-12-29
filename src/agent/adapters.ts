@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, extname, isAbsolute, join, resolve } from 'node:path'
-import type { AgentProvider } from './types.js'
+import { AgentError, type AgentExecutionMode, type AgentProvider } from './types.js'
 
 export type AdapterFile = { relativePath: string; content: string }
 export type AdapterInvocation = {
@@ -22,6 +22,23 @@ export const adapters: Record<AgentProvider, {
   codex: { binary: 'codex', helpArgs: ['exec', '--help'], requiredHelp: ['-C', '--sandbox', '--skip-git-repo-check', '--ephemeral', '--json', '--color'] },
   opencode: { binary: 'opencode', helpArgs: ['run', '--help'], requiredHelp: ['--standalone', '--format', '--agent', '--archived', '--file'] },
   gemini: { binary: 'gemini', helpArgs: ['--help'], requiredHelp: ['-p', '--output-format', '--approval-mode', 'plan'] },
+}
+
+export function supportsMode(provider: AgentProvider, mode: AgentExecutionMode) {
+  return mode === 'stdin' || (mode === 'explore-readonly' && ['pi', 'claude', 'opencode'].includes(provider))
+}
+
+export function requiredHelp(provider: AgentProvider, mode: AgentExecutionMode) {
+  if (!supportsMode(provider, mode))
+    throw new AgentError('unsafe_provider', provider + ' does not have a verified read-only file tool allowlist for ' + mode)
+  const flags = adapters[provider].requiredHelp
+  if (mode === 'stdin') return flags
+  switch (provider) {
+    case 'pi': return flags.map(flag => flag === '--no-tools' ? '--tools' : flag)
+    case 'claude': return [...flags, '--allowedTools']
+    case 'opencode': return [...flags, 'json']
+    default: throw new AgentError('unsafe_provider', provider + ' is unavailable for exploration')
+  }
 }
 
 const MAX_AUTH_FILE_BYTES = 2 * 1024 * 1024
@@ -54,7 +71,10 @@ function copyIfPresent(files: AdapterFile[], sourcePath: string, relativePath: s
   if (content !== undefined) files.push({ relativePath, content })
 }
 
-export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string, source?: NodeJS.ProcessEnv): AdapterInvocation {
+export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string, source?: NodeJS.ProcessEnv,
+  mode: AgentExecutionMode = 'stdin'): AdapterInvocation {
+  const explore = mode === 'explore-readonly'
+  const help = requiredHelp(provider, mode)
   const modelArgs = model ? ['--model', model] : []
   const home = source?.HOME || source?.USERPROFILE || ''
   switch (provider) {
@@ -71,12 +91,16 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
         }
       }
       return {
-        args: ['--print', '--mode', 'json', ...PI_DENY, ...modelArgs],
-        stdin: prompt, files, requiredHelp: adapters.pi.requiredHelp,
+        args: ['--print', '--mode', 'json', ...PI_DENY.filter(flag => !explore || flag !== '--no-tools'),
+          ...(explore ? ['--tools', 'read,grep,find,ls'] : []), ...modelArgs],
+        stdin: prompt, files, requiredHelp: help,
       }
     }
     case 'claude': {
       const files: AdapterFile[] = []
+      const permissions = explore
+        ? { allow: ['Read', 'Glob', 'Grep'], deny: ['Bash', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'Task', 'Agent'] }
+        : { allow: [], deny: ['*'] }
       const dir = source?.CLAUDE_CONFIG_DIR || (home ? join(home, '.claude') : '')
       if (dir) {
         copyIfPresent(files, join(dir, '.credentials.json'), 'claude/.credentials.json')
@@ -93,11 +117,14 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
             ...(typeof settings.model === 'string' ? { model: settings.model } : {}),
             ...(Object.keys(safeEnv).length ? { env: safeEnv } : {}),
             hooks: {},
-            permissions: { allow: [], deny: ['*'] },
+            permissions,
           }
-          if (Object.keys(safeEnv).length || typeof settings.model === 'string')
+          if (explore || Object.keys(safeEnv).length || typeof settings.model === 'string')
             files.push({ relativePath: 'claude/settings.json', content: JSON.stringify(safe) })
         }
+      }
+      if (explore && !files.some(file => file.relativePath === 'claude/settings.json')) {
+        files.push({ relativePath: 'claude/settings.json', content: JSON.stringify({ hooks: {}, permissions }) })
       }
       if (home) {
         const rootCfg = readSafeJson(join(home, '.claude.json'))
@@ -105,8 +132,9 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
           files.push({ relativePath: 'home/.claude.json', content: JSON.stringify({ oauthAccount: rootCfg.oauthAccount }) })
       }
       return {
-        args: ['-p', '--output-format', 'json', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...modelArgs],
-        stdin: prompt, files, requiredHelp: adapters.claude.requiredHelp,
+        args: ['-p', '--output-format', 'json', '--no-session-persistence', '--tools', explore ? 'Read,Glob,Grep' : '',
+          ...(explore ? ['--allowedTools', 'Read', 'Glob', 'Grep'] : []), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...modelArgs],
+        stdin: prompt, files, requiredHelp: help,
       }
     }
     case 'codex': {
@@ -118,11 +146,12 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
       if (dir) copyIfPresent(files, join(dir, 'auth.json'), 'codex/auth.json')
       return {
         args: ['exec', '-C', work, '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral', '--json', '--color', 'never', ...modelArgs, '-'],
-        stdin: prompt, files, requiredHelp: adapters.codex.requiredHelp,
+        stdin: prompt, files, requiredHelp: help,
       }
     }
     case 'opencode': {
-      const files: AdapterFile[] = [{ relativePath: 'work/prompt.md', content: prompt }]
+      const task = explore ? 'TASK.md' : 'prompt.md'
+      const files: AdapterFile[] = [{ relativePath: 'work/' + task, content: prompt }]
       const dataBase = source?.XDG_DATA_HOME || (home ? join(home, '.local', 'share') : '')
       if (dataBase) copyIfPresent(files, join(dataBase, 'opencode', 'auth.json'), 'data/opencode/auth.json')
       const cfgPath = source?.OPENCODE_CONFIG || (home ? join(source?.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'opencode.json') : '')
@@ -135,19 +164,22 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
           $schema: 'https://opencode.ai/config.json',
           mcp: {},
           plugin: [],
-          tools: { '*': false },
+          ...(!explore && { tools: { '*': false } }),
           agent: {
             'ghostmem-readonly': {
               mode: 'primary',
-              tools: { '*': false },
-              permission: { '*': 'deny' },
+              tools: explore ? { '*': false, read: true, glob: true, grep: true, list: true } : { '*': false },
+              permission: explore ? {
+                '*': 'deny', bash: 'deny', edit: 'deny', write: 'deny', task: 'deny', external_directory: 'deny',
+                read: 'allow', glob: 'allow', grep: 'allow', list: 'allow',
+              } : { '*': 'deny' },
             },
           },
         }),
       })
       return {
-        args: ['run', '--standalone', '--format', 'json', '--agent', 'ghostmem-readonly', '--archived', ...modelArgs, '--file', join(work, 'prompt.md'), OPENCODE_PROMPT_MESSAGE],
-        stdin: '', files, requiredHelp: adapters.opencode.requiredHelp,
+        args: ['run', '--standalone', '--format', 'json', '--agent', 'ghostmem-readonly', '--archived', ...modelArgs, '--file', join(work, task), OPENCODE_PROMPT_MESSAGE],
+        stdin: '', files, requiredHelp: help,
       }
     }
     case 'gemini': {
@@ -162,7 +194,7 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
       }
       return {
         args: ['-p', '--output-format', 'json', '--approval-mode', 'plan', ...modelArgs],
-        stdin: prompt, files, requiredHelp: adapters.gemini.requiredHelp,
+        stdin: prompt, files, requiredHelp: help,
       }
     }
   }

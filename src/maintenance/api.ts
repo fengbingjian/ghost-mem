@@ -5,15 +5,23 @@ import { snapshot } from '../config.js'
 import { wakeExecutor } from '../daemon.js'
 import { transaction, type DB } from '../db.js'
 import { loadMachine } from '../machine.js'
-import { proposals, resolve } from './review.js'
+import { ignoreAll, proposals, resolve, reviewCounts } from './review.js'
 
 const base = '/api/maintenance'
 function runs(db: DB, id?: string) {
+  const machine = loadMachine().machine_id
   const rows = db.prepare(`SELECT id,trigger,status,provider,model,created_at,started_at,finished_at,version,
-    cancel_requested,error_code,error_message,progress_json,coverage_json FROM automation_runs
-    WHERE machine_id=? AND kind='maintenance' AND (? IS NULL OR id=?) ORDER BY created_at DESC,id DESC LIMIT 100`)
-    .all(loadMachine().machine_id, id ?? null, id ?? null)
-  return rows.map(({ progress_json, coverage_json, ...row }) => ({ ...row, status: String(row.status),
+    cancel_requested,error_code,error_message,progress_json,coverage_json,input_json
+    FROM automation_runs
+    WHERE machine_id=? AND kind='maintenance' AND (? IS NULL OR id=?)
+      AND (status='awaiting_review' OR id IN (
+        SELECT id FROM automation_runs WHERE machine_id=? AND kind='maintenance' ORDER BY created_at DESC,id DESC LIMIT 100))
+    ORDER BY created_at DESC,id DESC`)
+    .all(machine, id ?? null, id ?? null, machine)
+  const counts = reviewCounts(db, rows.map(row => String(row.id)))
+  return rows.map(({ progress_json, coverage_json, input_json, ...row }) => ({ ...row, status: String(row.status),
+    ...counts(String(row.id)),
+    scopes: JSON.parse(String(input_json)).scopes,
     progress: JSON.parse(String(progress_json)), coverage: JSON.parse(String(coverage_json)) }))
 }
 
@@ -37,7 +45,8 @@ export function maintenanceApi(db: DB, path: string, method: string, body: unkno
     if (match) return detail(db, match[1])
     if (path === base + '/proposals') {
       const kind = z.enum(['duplicate','taxonomy','conflict','stale']).optional().parse(params.get('kind') || undefined)
-      return { proposals: proposals(db, kind) }
+      const runId = z.uuidv7().optional().parse(params.get('runId') ?? undefined)
+      return { proposals: proposals(db, kind, runId) }
     }
   }
   if (method === 'POST') {
@@ -56,6 +65,8 @@ export function maintenanceApi(db: DB, path: string, method: string, body: unkno
       wakeExecutor()
       return detail(db, id)
     }
+    const ignore = /^\/api\/maintenance\/runs\/([^/]+)\/ignore-all$/.exec(path)
+    if (ignore) return ignoreAll(db, ignore[1], body)
     const cancel = /^\/api\/maintenance\/runs\/([^/]+)\/cancel$/.exec(path)
     if (cancel) {
       z.strictObject({}).parse(body)

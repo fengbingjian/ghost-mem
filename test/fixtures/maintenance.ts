@@ -38,7 +38,10 @@ export async function setup() {
   const run = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], { env, cwd: root, encoding: 'utf8' })
   const tick = (manual = true) => scheduleTick(db, manual)!
   const execute = () => work(true, new AbortController().signal)
-  const api = (path: string, body?: unknown) => maintenanceApi(db, '/api/maintenance/' + path, body ? 'POST' : 'GET', body ?? {}, new URLSearchParams())
+  const api = (path: string, body?: unknown) => {
+    const [route, query] = path.split('?')
+    return maintenanceApi(db, '/api/maintenance/' + route, body ? 'POST' : 'GET', body ?? {}, new URLSearchParams(query))
+  }
   const detail = (id: string) => db.prepare('SELECT * FROM automation_runs WHERE id=?').get(id)!
   const scan = async () => {
     const id = tick()

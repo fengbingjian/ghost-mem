@@ -6,7 +6,7 @@ import { loadMachine } from '../machine.js'
 import { redact } from '../security/redact.js'
 import { now, uuid } from '../util.js'
 import { scheduleTick } from './schedule.js'
-import { scanMaintenance, supersedePrevious } from '../maintenance/scan.js'
+import { saveCursors, scanMaintenance, supersedePrevious } from '../maintenance/scan.js'
 import { scanImport } from '../import/scan.js'
 import { expireStaging } from '../import/staging.js'
 import type { Run } from './queue.js'
@@ -112,7 +112,10 @@ async function execute(db: DB, run: Run, stop: AbortSignal) {
     db.prepare(`UPDATE automation_runs SET status=?,finished_at=?,lease_owner=NULL,lease_until=NULL,version=version+1,
       error_code=?,error_message=? WHERE id=?`).run(status, now(), failure instanceof AgentError ? failure.code : failure ? 'scan_failed' : null,
       failure ? redact(failure.message).slice(0, 1000) : null, run.id)
-    if (status === 'awaiting_review' && run.kind === 'maintenance') supersedePrevious(db, run)
+    if (!failure && run.kind === 'maintenance') {
+      saveCursors(db, run)
+      if (status === 'awaiting_review') supersedePrevious(db, run)
+    }
     db.prepare('UPDATE import_sessions SET status=?,version=version+1 WHERE run_id=?').run(failure ? 'failed' : 'review', run.id)
     return true
   })

@@ -16,7 +16,8 @@ Initial release of GhostMem `0.1.0`.
 - Background agents receive only allowlisted environment variables and must pass subcommand-specific safety checks. Directory imports exclude the GhostMem state tree.
 - The automation worker schedules scans independently of daemon lease renewal. Interrupted model calls count toward the budget and require a new scan to retry.
 - Maintenance preserves unresolved conflicts across scans and applies the same eligibility checks to the review list and batch approval.
-- Scheduled and manual memory maintenance with local duplicate detection, bounded semantic review, side-by-side conflict decisions, explicit archival and atomic batch approval for disjoint taxonomy suggestions.
+- Scheduled and manual maintenance groups redacted local snapshots for read-only agent exploration. Review numbered merges, updates, archives and conflicts by run, with local duplicate detection and safe batch approval for disjoint metadata changes.
+- Ignore all remaining proposals in a run with one version-checked transaction that leaves memories, history and projections intact.
 - Capture hooks, incremental transcript processing, local heuristic proposals, manual review, `ghostmem flush` and an optional background daemon.
 - A local Web dashboard with authenticated sessions, search testing, memory review, project and group management, agent setup and configurable policies.
 - Portable workspace transfer with `ghostmem export --all`, read-only import previews and explicit consent for new project links. Full same-machine backups include the database, configuration, machine identity and manifest.

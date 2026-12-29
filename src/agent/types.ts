@@ -45,7 +45,7 @@ export const importOutputSchema = z.strictObject({
 export type ImportProposal = z.output<typeof importOutputSchema>['proposals'][number]
 export type ImportOutput = z.output<typeof importOutputSchema>
 
-const revisionFieldsSchema = z.strictObject({
+export const revisionFieldsSchema = z.strictObject({
   category: categorySchema.optional(),
   topic: topicSchema.optional(),
   title: fieldsShape.title.optional(),
@@ -58,83 +58,40 @@ export const metadataFieldsSchema = z.strictObject({
   topic: topicSchema.optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
 }).refine((fields) => fields.category !== undefined || fields.topic !== undefined || fields.tags !== undefined, 'metadata fields are required')
-const proposalBase = {
-  dedupe_key: z.string().min(1).max(256),
-  target_ids: z.array(z.uuidv7()).min(1).max(8),
-  expected_versions: z.array(z.int().positive()).min(1).max(8),
-  rationale: z.string().trim().min(1).max(4000),
-}
-const duplicateFieldsSchema = z.strictObject({
-  content: fieldsShape.content,
-  title: fieldsShape.title.optional(),
-  summary: fieldsShape.summary.optional(),
-  category: categorySchema.optional(),
-  topic: topicSchema.optional(),
-  tags: tagsSchema.optional(),
-  confidence: z.number().min(0).max(1).optional(),
-})
-const duplicateProposal = z.strictObject({
-  kind: z.literal('duplicate'), action: z.literal('merge'), ...proposalBase,
-  payload: z.strictObject({ keep_id: z.uuidv7(), fields: duplicateFieldsSchema }),
-})
-const taxonomyProposal = z.strictObject({
-  kind: z.literal('taxonomy'), action: z.literal('reclassify'), ...proposalBase,
-  payload: metadataFieldsSchema,
-})
-const conflictProposal = z.strictObject({
-  kind: z.literal('conflict'), action: z.literal('manual_review'), ...proposalBase,
-  payload: z.strictObject({
-    conflicts: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
-    evidence: z.array(z.strictObject({ id: z.uuidv7(), quote: z.string().trim().min(1).max(2000) })).max(20).optional(),
-  }),
-})
-const staleArchiveProposal = z.strictObject({
-  kind: z.literal('stale'), action: z.literal('archive'), ...proposalBase,
-  payload: z.strictObject({}).optional().default({}),
-})
-const staleReviseProposal = z.strictObject({
-  kind: z.literal('stale'), action: z.literal('revise'), ...proposalBase,
-  payload: z.strictObject({ fields: revisionFieldsSchema }),
-})
-export const maintenanceProposalSchema = z.discriminatedUnion('action', [
-  duplicateProposal, taxonomyProposal, conflictProposal, staleArchiveProposal, staleReviseProposal,
-]).superRefine((proposal, context) => {
-  if (proposal.target_ids.length !== proposal.expected_versions.length)
-    context.addIssue({ code: 'custom', message: 'target_ids and expected_versions must have equal length', path: ['expected_versions'] })
-  if (new Set(proposal.target_ids).size !== proposal.target_ids.length)
-    context.addIssue({ code: 'custom', message: 'target_ids must be unique', path: ['target_ids'] })
-  if ((proposal.kind === 'duplicate' && proposal.target_ids.length !== 2)
-    || (proposal.kind === 'conflict' && proposal.target_ids.length !== 2)
-    || (proposal.kind === 'taxonomy' && proposal.target_ids.length !== 1)
-    || (proposal.kind === 'stale' && proposal.target_ids.length !== 1))
-    context.addIssue({ code: 'custom', message: 'wrong target count for proposal kind', path: ['target_ids'] })
-  if (proposal.kind === 'conflict' && proposal.payload.evidence?.some(item => !proposal.target_ids.includes(item.id)))
-    context.addIssue({ code: 'custom', message: 'Evidence must reference a conflict target', path: ['payload', 'evidence'] })
-  if (proposal.kind === 'duplicate' && !proposal.target_ids.includes(proposal.payload.keep_id))
-    context.addIssue({ code: 'custom', message: 'keep_id must be one of target_ids', path: ['payload', 'keep_id'] })
+export const memoryRef = z.string().regex(/^M(?:\d{3}|[1-9]\d{3,})$/).refine(ref => ref !== 'M000')
+const targets = (min: number, max: number) => z.array(memoryRef).min(min).max(max)
+  .refine(refs => new Set(refs).size === refs.length, 'Targets must be distinct')
+const reason = z.string().trim().min(1).max(4000)
+export const mergeFieldsSchema = revisionFieldsSchema.safeExtend({ content: fieldsShape.content })
+export const maintenanceOperationSchema = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('merge'), targets: targets(2, 8), keep: memoryRef, fields: mergeFieldsSchema, reason }),
+  z.strictObject({ action: z.literal('update'), targets: targets(1, 1), fields: revisionFieldsSchema, reason }),
+  z.strictObject({ action: z.literal('archive'), targets: targets(1, 1), reason }),
+  z.strictObject({ action: z.literal('conflict'), targets: targets(2, 2), reason,
+    evidence: z.array(z.strictObject({ ref: memoryRef, quote: z.string().trim().min(1).max(2000) })).max(8).optional() }),
+]).superRefine((operation, context) => {
+  if (operation.action === 'merge' && !operation.targets.includes(operation.keep))
+    context.addIssue({ code: 'custom', message: 'Keeper must be a target', path: ['keep'] })
+  if (operation.action === 'conflict' && operation.evidence?.some(item => !operation.targets.includes(item.ref)))
+    context.addIssue({ code: 'custom', message: 'Evidence must reference a target', path: ['evidence'] })
 })
 export const maintenanceOutputSchema = z.strictObject({
   schema: z.literal('ghostmem.maintenance.v1'),
-  proposals: z.array(maintenanceProposalSchema).max(100),
-}).superRefine((output, context) => {
-  const keys = new Set<string>()
-  output.proposals.forEach((proposal, index) => {
-    if (keys.has(proposal.dedupe_key))
-      context.addIssue({ code: 'custom', message: 'duplicate dedupe_key', path: ['proposals', index, 'dedupe_key'] })
-    keys.add(proposal.dedupe_key)
-  })
+  summary: z.string().trim().min(1).max(2000),
+  operations: z.array(maintenanceOperationSchema).max(100),
 })
-export type MaintenanceProposal = z.output<typeof maintenanceProposalSchema>
+export type MaintenanceOperation = z.output<typeof maintenanceOperationSchema>
 export type MaintenanceOutput = z.output<typeof maintenanceOutputSchema>
 
 export type AgentProtocolOutput = {
   import: ImportOutput
   maintenance: MaintenanceOutput
 }
-export type AllowedMemoryTarget = { id: string; version: number }
+export type AgentExecutionMode = 'stdin' | 'explore-readonly'
+export type SnapshotFile = { relativePath: string; content: string }
 export type AgentOutputContext = {
   targets?: readonly AgentTarget[]
-  memories?: readonly AllowedMemoryTarget[]
+  refs?: readonly string[]
 }
 
 export class AgentError extends Error {
@@ -164,7 +121,9 @@ export type AgentRunRequest<P extends AgentProtocol = AgentProtocol> = {
   signal?: AbortSignal
   beforeDispatch?: () => void
   context?: AgentOutputContext
-}
+} & (P extends 'import'
+  ? { protocol: 'import'; mode: 'stdin'; snapshotFiles?: never }
+  : { protocol: 'maintenance'; mode: 'explore-readonly'; snapshotFiles: readonly SnapshotFile[] })
 
 export type AgentCapabilities = {
   provider: AgentProvider

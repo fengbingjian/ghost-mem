@@ -142,7 +142,7 @@ export async function scanImport(db: DB, { run, signal, commit }: Execution) {
         '), topic (null or short domain <=64 chars), title, summary, content, tags (string array), confidence (number 0 to 1).',
       'Target: ' + JSON.stringify(target), 'Documents: ' + JSON.stringify(batch.map(item => item.text)),
     ].join('\n')
-    const { result } = await runner.run({ protocol: 'import', provider: run.provider, model: run.model,
+    const { result } = await runner.run({ protocol: 'import', mode: 'stdin', provider: run.provider, model: run.model,
       timeoutSeconds: run.timeout_seconds, prompt, signal, context: { targets: [target] },
       beforeDispatch: () => commit(() => {
         progress.batch = { number: ++progress.calls, status: 'dispatched', chunks: batch.length }

@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs'
-import { AgentError, AgentRunner, agentProviders, resolveAgentExecutable, type AgentProvider } from '../agent/index.js'
+import { AgentError, AgentRunner, agentProviders, resolveAgentExecutable, type AgentProvider, type AgentExecutionMode } from '../agent/index.js'
+import { supportsMode } from '../agent/adapters.js'
 import type { ConfigSnapshot } from '../config.js'
 import type { DB } from '../db.js'
 import { loadMachine, registerMachine } from '../machine.js'
@@ -25,20 +26,21 @@ export type Run = {
   lease_generation: number
 }
 
-function probeKey(provider: AgentProvider, executable: string, env: NodeJS.ProcessEnv) {
+function probeKey(provider: AgentProvider, mode: AgentExecutionMode, executable: string, env: NodeJS.ProcessEnv) {
   let meta = ''
   try {
     const st = statSync(executable)
-    meta = `${st.mtimeMs}:${st.size}`
+    meta = `${st.mtimeMs}:${st.size}:${st.mode}`
   } catch { /* fallback to path only */ }
-  return [provider, executable, meta, env.PATH ?? env.Path ?? '', env.HOME ?? ''].join('\0')
+  return [provider, mode, executable, meta, env.PATH ?? env.Path ?? '', env.HOME ?? ''].join('\0')
 }
 
 async function probeProvider(provider: AgentProvider, runner: AgentRunner, env: NodeJS.ProcessEnv,
-  useCache: boolean, refresh: boolean): Promise<ProviderStatus> {
+  mode: AgentExecutionMode, useCache: boolean, refresh: boolean): Promise<ProviderStatus> {
+  if (!supportsMode(provider, mode)) return { provider, available: false, reason: 'unsafe_provider' }
   const executable = resolveAgentExecutable(provider, env)
   if (!executable) return { provider, available: false, reason: 'agent_unavailable' }
-  const key = probeKey(provider, executable, env)
+  const key = probeKey(provider, mode, executable, env)
   const ts = Date.now()
   if (useCache && !refresh) {
     const cached = probeCache.get(key)
@@ -48,7 +50,7 @@ async function probeProvider(provider: AgentProvider, runner: AgentRunner, env: 
   if (existing) return existing
   const promise = (async (): Promise<ProviderStatus> => {
     try {
-      const cap = await runner.capabilities(provider)
+      const cap = await runner.capabilities(provider, mode)
       const value: ProviderStatus = { provider, available: true, version: cap.version }
       if (useCache) probeCache.set(key, { value, expires: Date.now() + AGENT_CACHE_TTL_MS })
       return value
@@ -70,12 +72,12 @@ export function clearAgentProbeCache() {
   probeInFlight.clear()
 }
 
-export async function detectAgents(snap: ConfigSnapshot, options: { refresh?: boolean; env?: NodeJS.ProcessEnv; useCache?: boolean } = {}) {
+export async function detectAgents(snap: ConfigSnapshot, options: { mode?: AgentExecutionMode; refresh?: boolean; env?: NodeJS.ProcessEnv; useCache?: boolean } = {}) {
   const env = options.env ?? process.env
   const useCache = options.useCache ?? (env.NODE_ENV !== 'test')
   const refresh = options.refresh === true
   const runner = new AgentRunner({ env })
-  const providers = await Promise.all(agentProviders.map(provider => probeProvider(provider, runner, env, useCache, refresh)))
+  const providers = await Promise.all(agentProviders.map(provider => probeProvider(provider, runner, env, options.mode ?? 'stdin', useCache, refresh)))
   const selection = snap.config.background_agent.provider
   const current = providers.find(item => item.available && (selection === 'auto' || item.provider === selection))
   return { providers, current: current?.provider ?? null, selection }

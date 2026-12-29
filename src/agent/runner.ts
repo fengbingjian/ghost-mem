@@ -1,17 +1,20 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { redact } from '../security/redact.js'
-import { adapterInvocation, adapters, isolatedEnvironment, resolveAgentExecutable } from './adapters.js'
+import { adapterInvocation, adapters, isolatedEnvironment, requiredHelp, resolveAgentExecutable, supportsMode } from './adapters.js'
 import { extractFinalText, parseAgentOutput } from './parse.js'
 import {
-  AgentError, agentProviders, type AgentOutput, type AgentProtocol, type AgentProvider,
+  AgentError, agentProviders, memoryRef, type AgentExecutionMode, type AgentOutput, type AgentProtocol, type AgentProvider,
   type AgentProviderSelection, type AgentRunRequest,
 } from './types.js'
 
 const STDOUT_LIMIT = 2 * 1024 * 1024
+const EXPLORE_LIMIT = 32 * 1024 * 1024
+const FINAL_LIMIT = 512 * 1024
 const STDERR_TAIL = 64 * 1024
 const KILL_GRACE_MS = 3000
 const PROBE_TIMEOUT_MS = 5000
@@ -22,6 +25,94 @@ export type AgentRunnerOptions = {
   home?: string
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
+}
+
+function createOwnedDirectory(path: string) {
+  mkdirSync(path, { mode: 0o700 })
+  try {
+    const marker = join(path, '.owner.json')
+    writeFileSync(marker, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600, flag: 'wx' })
+    chmodSync(marker, 0o600)
+  } catch (error) {
+    rmSync(path, { recursive: true, force: true })
+    throw error
+  }
+}
+
+function removeWorkspace(path: string) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+  try {
+    fchmodSync(fd, 0o700)
+    for (const name of readdirSync(path)) {
+      const child = join(path, name)
+      if (lstatSync(child).isDirectory()) removeWorkspace(child)
+    }
+  } finally { closeSync(fd) }
+  rmSync(path, { recursive: true, force: true })
+}
+
+const PROBE_NAME = /^\.probe-[0-9a-f-]{36}$/
+
+function isGhostMemSkeleton(path: string, name: string) {
+  if (!RUN_ID.test(name) && !PROBE_NAME.test(name) && !name.startsWith('.probe-')) return false
+  const work = lstatSync(join(path, 'work'), { throwIfNoEntry: false })
+  return Boolean(work?.isDirectory() && !work.isSymbolicLink())
+}
+
+function isOrphan(path: string, name: string, mtimeMs: number) {
+  const marker = join(path, '.owner.json')
+  const stat = lstatSync(marker, { throwIfNoEntry: false })
+  if (!stat) return Date.now() - mtimeMs > 60_000 && isGhostMemSkeleton(path, name)
+  if (!stat.isFile() || stat.size > 1024) return false
+  const fd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const { pid } = JSON.parse(readFileSync(fd, 'utf8'))
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+    try { process.kill(pid, 0) }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' }
+    return false
+  } finally { closeSync(fd) }
+}
+
+function reapOrphanRuns(root: string) {
+  let names: string[]
+  try { names = readdirSync(root) } catch { return }
+  for (const name of names) {
+    const path = join(root, name)
+    try {
+      const stat = lstatSync(path)
+      if (stat.isDirectory() && isOrphan(path, name, stat.mtimeMs)) removeWorkspace(path)
+    } catch { /* A concurrent cleanup or unreadable owner must not block new runs. */ }
+  }
+}
+
+function snapshotRefs(request: AgentRunRequest) {
+  const invalid = () => new AgentError('invalid_request', 'Invalid agent mode or snapshot files')
+  if (request.protocol === 'import') {
+    if (request.mode !== 'stdin' || request.snapshotFiles !== undefined) throw invalid()
+    return []
+  }
+  if (request.protocol !== 'maintenance' || request.mode !== 'explore-readonly' || !Array.isArray(request.snapshotFiles))
+    throw invalid()
+  const refs = new Set<string>()
+  let index = false
+  let bytes = 0
+  for (const file of request.snapshotFiles) {
+    if (typeof file?.relativePath !== 'string' || typeof file.content !== 'string') throw invalid()
+    const size = Buffer.byteLength(file.content)
+    bytes += size
+    if (size > 256 * 1024 || bytes > 8 * 1024 * 1024) throw invalid()
+    if (file.relativePath === 'INDEX.md' && !index) {
+      index = true
+      continue
+    }
+    const ref = file.relativePath.slice(6, -3)
+    if (file.relativePath !== 'items/' + ref + '.md' || !memoryRef.safeParse(ref).success || refs.has(ref)) throw invalid()
+    refs.add(ref)
+  }
+  if (!index || !refs.size || refs.size > 1000) throw invalid()
+  return [...refs]
 }
 
 function killGroup(child: Pick<ChildProcess, 'pid' | 'kill'>, signal: NodeJS.Signals, platform: NodeJS.Platform) {
@@ -105,10 +196,11 @@ export class AgentRunner {
     if (!lstatSync(root).isDirectory() || realpathSync(root) !== root)
       throw new AgentError('invalid_request', 'Unsafe agent workspace')
     chmodSync(root, 0o700)
+    reapOrphanRuns(root)
     return root
   }
 
-  private async preflight(provider: AgentProvider, executable: string, probeRoot: string, signal?: AbortSignal): Promise<string> {
+  private async preflight(provider: AgentProvider, executable: string, probeRoot: string, mode: AgentExecutionMode, signal?: AbortSignal): Promise<string> {
     prepareIsolation(probeRoot)
     const work = join(probeRoot, 'work')
     mkdirSync(work, { mode: 0o700 })
@@ -122,26 +214,28 @@ export class AgentRunner {
     ])
     if (!version.trim()) throw new AgentError('preflight_failed', provider + ' did not report a version')
     const tokens = new Set(help.match(/[\w-]+/g))
-    const missing = adapter.requiredHelp.filter(flag => !tokens.has(flag))
+    const missing = requiredHelp(provider, mode).filter(flag => !tokens.has(flag))
     if (missing.length)
       throw new AgentError('unsafe_provider', provider + ' is missing required read-only flags: ' + missing.join(', '))
     return version.trim().split(/\r?\n/)[0]
   }
 
-  async capabilities(provider: AgentProvider): Promise<{ provider: AgentProvider; executable: string; version: string }> {
+  async capabilities(provider: AgentProvider, mode: AgentExecutionMode = 'stdin'): Promise<{ provider: AgentProvider; executable: string; version: string }> {
     if (!agentProviders.includes(provider)) throw new AgentError('invalid_request', 'Unknown background agent provider')
+    requiredHelp(provider, mode)
     const executable = resolveAgentExecutable(provider, this.env)
     if (!executable) throw new AgentError('agent_unavailable', provider + ' is not installed')
     const probeRoot = join(this.runsRoot(), '.probe-' + randomUUID())
-    mkdirSync(probeRoot, { mode: 0o700 })
+    createOwnedDirectory(probeRoot)
     try {
-      return { provider, executable, version: await this.preflight(provider, executable, probeRoot) }
+      return { provider, executable, version: await this.preflight(provider, executable, probeRoot, mode) }
     }
-    finally { rmSync(probeRoot, { recursive: true, force: true }) }
+    finally { removeWorkspace(probeRoot) }
   }
 
   async run<P extends AgentProtocol>(request: AgentRunRequest<P>): Promise<AgentOutput<P>> {
-    if (!request.prompt.trim()) throw new AgentError('invalid_request', 'Prompt is required')
+    const refs = snapshotRefs(request)
+    if (typeof request.prompt !== 'string' || !request.prompt.trim()) throw new AgentError('invalid_request', 'Prompt is required')
     const model = request.model ?? ''
     if (typeof model !== 'string' || !MODEL.test(model))
       throw new AgentError('invalid_request', 'Invalid background agent model')
@@ -159,38 +253,43 @@ export class AgentRunner {
     const selection: AgentProviderSelection = request.provider ?? 'auto'
     if (selection !== 'auto' && !agentProviders.includes(selection))
       throw new AgentError('invalid_request', 'Unknown background agent provider')
+    if (selection !== 'auto') requiredHelp(selection, request.mode)
     if (request.signal?.aborted) throw new AgentError('canceled', 'Agent run was canceled')
     const runId = request.runId ?? randomUUID()
     if (!RUN_ID.test(runId)) throw new AgentError('invalid_request', 'Invalid agent run ID')
 
+    const deadline = Date.now() + timeoutMs
+    const timeoutSignal = request.mode === 'explore-readonly' ? AbortSignal.timeout(timeoutMs) : undefined
+    const signal = timeoutSignal && request.signal ? AbortSignal.any([request.signal, timeoutSignal]) : timeoutSignal ?? request.signal
     const runRoot = join(this.runsRoot(), runId)
-    mkdirSync(runRoot, { mode: 0o700 })
-    chmodSync(runRoot, 0o700)
+    createOwnedDirectory(runRoot)
     const work = join(runRoot, 'work')
-    mkdirSync(work, { mode: 0o700 })
-    chmodSync(work, 0o700)
-
+    const items = join(work, 'items')
     try {
+      mkdirSync(work, { mode: 0o700 })
       prepareIsolation(runRoot)
       const candidates: AgentProvider[] = selection === 'auto' ? [...agentProviders] : [selection]
       let selected: { provider: AgentProvider; executable: string; model: string; env: NodeJS.ProcessEnv } | undefined
       const failures: string[] = []
       for (const provider of candidates) {
+        if (!supportsMode(provider, request.mode)) continue
         const executable = resolveAgentExecutable(provider, this.env)
         if (!executable) { failures.push(provider + ': not installed'); continue }
         try {
           const env = isolatedEnvironment(provider, runRoot, this.env, dirname(executable))
           const probeRoot = join(runRoot, 'preflight-' + randomUUID())
-          mkdirSync(probeRoot, { mode: 0o700 })
+          createOwnedDirectory(probeRoot)
           try {
-            await this.preflight(provider, executable, probeRoot, request.signal)
+            await this.preflight(provider, executable, probeRoot, request.mode, signal)
           } finally {
-            rmSync(probeRoot, { recursive: true, force: true })
+            removeWorkspace(probeRoot)
           }
           request.signal?.throwIfAborted()
           selected = { provider, executable, model, env }
           break
         } catch (error) {
+          if (request.signal?.aborted) throw new AgentError('canceled', 'Agent run was canceled')
+          if (timeoutSignal?.aborted) throw new AgentError('timeout', 'Agent preflight timed out')
           const message = error instanceof Error ? error.message : String(error)
           failures.push(provider + ': ' + message)
           if (selection !== 'auto') throw new AgentError('agent_unavailable', message, { cause: error })
@@ -199,7 +298,7 @@ export class AgentRunner {
       if (!selected) throw new AgentError('agent_unavailable', 'No usable background agent: ' + failures.join('; '))
 
       const { provider, executable, env } = selected
-      const invocation = adapterInvocation(provider, work, model, request.prompt, this.env)
+      const invocation = adapterInvocation(provider, work, model, request.prompt, this.env, request.mode)
       for (const file of invocation.files) {
         const target = resolve(runRoot, file.relativePath)
         if (!target.startsWith(runRoot + sep)) throw new AgentError('invalid_request', 'Invalid adapter file path')
@@ -207,24 +306,38 @@ export class AgentRunner {
         writeFileSync(target, file.content, { mode: 0o600, flag: 'wx' })
         chmodSync(target, 0o600)
       }
+      if (request.mode === 'explore-readonly') {
+        mkdirSync(items, { mode: 0o700 })
+        for (const file of request.snapshotFiles) {
+          const target = join(work, file.relativePath)
+          writeFileSync(target, file.content, { mode: 0o400, flag: 'wx' })
+          chmodSync(target, 0o400)
+        }
+        if (provider === 'opencode') chmodSync(join(work, 'TASK.md'), 0o400)
+        chmodSync(items, 0o500)
+        chmodSync(work, 0o500)
+      }
       request.signal?.throwIfAborted()
+      const remaining = timeoutSignal ? deadline - Date.now() : timeoutMs
+      if (remaining <= 0) throw new AgentError('timeout', 'Agent timed out before dispatch')
       request.beforeDispatch?.()
-      const result = await this.execute(provider, executable, invocation, work, env, runId, timeoutMs, request)
+      const result = await this.execute(provider, executable, invocation, work, env, runId, remaining, request, refs)
       return {
         provider, model, protocol: request.protocol, exitCode: 0,
         result: result.result as AgentOutput<P>['result'], stderrTail: result.stderrTail,
       }
     } finally {
-      rmSync(runRoot, { recursive: true, force: true })
+      removeWorkspace(runRoot)
     }
   }
 
   private execute<P extends AgentProtocol>(
     provider: AgentProvider, executable: string,
     invocation: ReturnType<typeof adapterInvocation>, work: string,
-    env: NodeJS.ProcessEnv, _runId: string, timeoutMs: number, request: AgentRunRequest<P>,
+    env: NodeJS.ProcessEnv, _runId: string, timeoutMs: number, request: AgentRunRequest<P>, refs: string[],
   ): Promise<{ result: unknown; stderrTail: string }> {
     return new Promise((resolveRun, reject) => {
+      const limit = request.mode === 'explore-readonly' ? EXPLORE_LIMIT : STDOUT_LIMIT
       let stdout: Buffer[] = [], stdoutBytes = 0, settled = false
       let stderr: Buffer<ArrayBufferLike> = Buffer.alloc(0)
       let termination: AgentError | undefined
@@ -261,9 +374,9 @@ export class AgentRunner {
       child.stdin.on('error', () => { /* the child may exit before consuming stdin */ })
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutBytes += chunk.length
-        if (stdoutBytes > STDOUT_LIMIT) {
+        if (stdoutBytes > limit) {
           stdout = []
-          stop(new AgentError('stdout_limit', 'Agent stdout exceeded ' + STDOUT_LIMIT + ' bytes'))
+          stop(new AgentError('stdout_limit', 'Agent stdout exceeded ' + limit + ' bytes'))
           return
         }
         stdout.push(chunk)
@@ -283,9 +396,11 @@ export class AgentRunner {
         try {
           const output = Buffer.concat(stdout).toString('utf8')
           const text = extractFinalText(provider, output)
+          if (request.mode === 'explore-readonly' && Buffer.byteLength(text) > FINAL_LIMIT)
+            throw new AgentError('stdout_limit', 'Final maintenance output exceeds 512 KiB')
           const result = request.protocol === 'import'
             ? parseAgentOutput('import', text, request.context)
-            : parseAgentOutput('maintenance', text, request.context)
+            : parseAgentOutput('maintenance', text, { refs })
           finish(undefined, { result, stderrTail })
         } catch (error) {
           finish(error instanceof AgentError ? error : new AgentError('invalid_output', 'Invalid agent output', { cause: error }))
