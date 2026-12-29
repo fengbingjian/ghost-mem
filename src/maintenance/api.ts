@@ -5,6 +5,7 @@ import { snapshot } from '../config.js'
 import { wakeExecutor } from '../daemon.js'
 import { transaction, type DB } from '../db.js'
 import { loadMachine } from '../machine.js'
+import type { AdvisoryManager } from './advisory/manager.js'
 import { ignoreAll, proposals, resolve, reviewCounts } from './review.js'
 
 const base = '/api/maintenance'
@@ -31,7 +32,7 @@ function detail(db: DB, id: string) {
   return run
 }
 
-export function maintenanceApi(db: DB, path: string, method: string, body: unknown, params: URLSearchParams) {
+export function maintenanceApi(db: DB, path: string, method: string, body: unknown, params: URLSearchParams, advisory?: AdvisoryManager) {
   if (method === 'GET') {
     if (path === base + '/status') {
       const snap = snapshot()
@@ -78,7 +79,14 @@ export function maintenanceApi(db: DB, path: string, method: string, body: unkno
     }
     if (path === base + '/proposals/batch-safe') return resolve(db, body)
     const match = /^\/api\/maintenance\/proposals\/([^/]+)\/resolve$/.exec(path)
-    if (match) return resolve(db, body, match[1])
+    if (match) {
+      if (body && typeof body === 'object' && 'advisoryRef' in body) {
+        const { advisoryRef, ...decision } = body
+        if (!advisory) throw Object.assign(Error('Advisory source unavailable'), { code: 'CONFLICT' })
+        return advisory.confirm(match[1], advisoryRef, decision, () => resolve(db, decision, match[1]))
+      }
+      return resolve(db, body, match[1])
+    }
   }
   throw Object.assign(Error('Maintenance endpoint not found'), { code: 'NOT_FOUND' })
 }

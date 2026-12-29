@@ -1,6 +1,6 @@
 import { redact } from '../security/redact.js'
 import {
-  AgentError, agentFieldsSchema, importOutputSchema, maintenanceOutputSchema,
+  AgentError, advisoryOutputSchema, agentFieldsSchema, importOutputSchema, maintenanceOutputSchema,
   type AgentOutputContext, type AgentProtocol, type AgentProtocolOutput, type AgentProvider, type AgentTarget,
 } from './types.js'
 
@@ -41,6 +41,7 @@ function targetKey(target: Pick<AgentTarget, 'scope_type' | 'scope_id' | 'locali
 
 export function parseAgentOutput(protocol: 'import', raw: string, context?: AgentOutputContext): AgentProtocolOutput['import']
 export function parseAgentOutput(protocol: 'maintenance', raw: string, context?: AgentOutputContext): AgentProtocolOutput['maintenance']
+export function parseAgentOutput(protocol: 'advisory', raw: string, context?: AgentOutputContext): AgentProtocolOutput['advisory']
 export function parseAgentOutput(
   protocol: AgentProtocol, raw: string, context: AgentOutputContext = {},
 ): AgentProtocolOutput[AgentProtocol] {
@@ -53,6 +54,14 @@ export function parseAgentOutput(
       throw new AgentError('invalid_target', 'Import proposal references a target outside the allowed whitelist')
     const normalized = importOutputSchema.safeParse(redactStrings(parsed.data))
     if (!normalized.success) throw new AgentError('invalid_output', 'Invalid redacted import proposal: ' + issues(normalized.error))
+    return normalized.data
+  }
+  if (protocol === 'advisory') {
+    const parsed = advisoryOutputSchema.safeParse(value)
+    if (!parsed.success) throw new AgentError('invalid_output', 'Invalid advisory report')
+    const normalized = advisoryOutputSchema.safeParse(redactStrings(parsed.data))
+    if (!normalized.success || normalized.data.findings.some((finding, index) => finding.path !== parsed.data.findings[index].path))
+      throw new AgentError('invalid_output', 'Invalid redacted advisory report')
     return normalized.data
   }
   const parsed = maintenanceOutputSchema.safeParse(value)
@@ -109,7 +118,23 @@ function unwrapProviderValue(provider: AgentProvider, value: unknown): string | 
 }
 
 // Provider JSON wrappers are transport metadata; the assistant's final text still undergoes strict contract parsing.
-export function extractFinalText(provider: AgentProvider, stdout: string): string {
+export function extractFinalText(provider: AgentProvider, stdout: string, metadata?: { nativeSessionId?: string; effectiveModel?: string }): string {
+  function capture(value: unknown) {
+    if (!metadata || !record(value)) return
+    const message = provider === 'pi' && value.type === 'message_end' && record(value.message) ? value.message : undefined
+    const model = message?.role === 'assistant' && typeof message.provider === 'string' && typeof message.model === 'string'
+      ? message.provider + '/' + message.model
+      : provider === 'claude' && value.type === 'result' && record(value.modelUsage) && Object.keys(value.modelUsage).length === 1
+        ? Object.keys(value.modelUsage)[0] : undefined
+    if (model) metadata.effectiveModel = model
+    const id = provider === 'claude' && value.type === 'result' ? value.session_id
+      : provider === 'opencode' && ['step_start', 'step_finish', 'text', 'tool_use'].includes(String(value.type)) ? value.sessionID
+        : provider === 'pi' && value.type === 'session' ? value.id : undefined
+    if (id === undefined) return
+    if (typeof id !== 'string' || (metadata.nativeSessionId && metadata.nativeSessionId !== id))
+      throw new AgentError('invalid_session', 'Inconsistent session identity')
+    metadata.nativeSessionId = id
+  }
   const trimmed = stdout.trim()
   if (trimmed.startsWith('```')) return stdout
   let document: unknown
@@ -123,6 +148,7 @@ export function extractFinalText(provider: AgentProvider, stdout: string): strin
       try { item = JSON.parse(line) }
       catch { return stdout }
       if (!record(item)) continue
+      capture(item)
       if (item.type === 'turn.failed' || item.type === 'error') reportedError(provider, item)
       if (provider === 'opencode' && ['step_start', 'tool_use', 'tool_result'].includes(String(item.type))) final = ''
       if (provider === 'pi' && (item.type === 'tool_execution_start' || item.type === 'tool_execution_end' ||
@@ -136,6 +162,7 @@ export function extractFinalText(provider: AgentProvider, stdout: string): strin
   }
   if (record(document) && typeof document.schema === 'string' && document.schema.startsWith('ghostmem.'))
     return stdout
+  capture(document)
   const extracted = unwrapProviderValue(provider, document)
   return extracted ?? stdout
 }

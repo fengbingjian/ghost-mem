@@ -255,6 +255,7 @@ function updateMachine(machine) {
     h('strong', { class: 'ellipsis', text: machine.label || '本机', title: machine.label }), h('small', { text: '当前设备' })))
 }
 function showReauth() {
+  state.closeAdvisories?.()
   state.creds = null
   renderVersion++
   clearLoadingIndicator()
@@ -276,7 +277,9 @@ async function bootstrap() {
       if (!response.ok) { showReauth(); return }
       const data = await response.json()
       if (!data.authDisabled) { showReauth(); return }
-      state.creds = { authDisabled: true, sessionProof: '', csrfToken: '' }
+      const session = await fetch('/api/auth/session')
+      if (!session.ok) { showReauth(); return }
+      state.creds = { authDisabled: true, sessionProof: '', csrfToken: (await session.json()).csrf }
       state.route = parseRouteHash(location.hash)
       syncRouteHash(state.route, true)
       document.querySelector('.brand-version').textContent = 'v' + data.version
@@ -408,6 +411,7 @@ function clearLoadingIndicator() {
 async function renderScreen({ focus = false } = {}) {
   if (!state.creds) return
   clearLoadingIndicator()
+  state.closeAdvisories?.()
   const version = ++renderVersion
   const route = state.route
   const main = $('main')
@@ -3027,13 +3031,13 @@ function maintenanceDiff(item, dirs) {
       h('small', { text: caption }), prose(maintenanceValue(key, index ? item.payload.fields[key] : row[key], dirs)))))))
 }
 
-function maintenanceEditor(item, dirs, send, reload) {
+function maintenanceEditor(item, dirs, send, reload, draft) {
   const { targets, refs, payload, displayAction } = item
   const merging = displayAction !== 'update'
   const taxonomy = item.kind === 'taxonomy'
   const conflict = displayAction === 'conflict'
   const keep = select([['', '请选择保留项'], ...targets.map((row, i) => [row.id, refs[i] + ' · ' + row.title])],
-    payload.keep_id || '', { required: true })
+    draft?.keep_id || payload.keep_id || '', { required: true })
   const category = select(dirs.categories.map(({ id, title }) => [id, title]), '')
   const topic = h('input', { maxlength: 64, disabled: targets[0].tier === 'episodic' })
   const tags = h('input', { placeholder: '用逗号分隔' })
@@ -3046,10 +3050,10 @@ function maintenanceEditor(item, dirs, send, reload) {
   function loadFields() {
     const index = merging ? targets.findIndex(row => row.id === keep.value) : 0
     const row = targets[index] || targets[0]
-    const values = { ...row, ...payload.fields }
+    const values = { ...row, ...(draft ? draft.fields : payload.fields) }
     if (topic.disabled) values.topic = null
-    if (conflict) values.content = targets.map(target => target.content).join('\n\n')
-    if (item.redacted && (merging || 'content' in payload.fields)) values.content = ''
+    if (conflict && !draft) values.content = targets.map(target => target.content).join('\n\n')
+    if (item.redacted && !draft && (merging || 'content' in payload.fields)) values.content = ''
     for (const [key, control] of Object.entries(controls)) {
       control.value = key === 'tags' ? values.tags.join(', ') : values[key] ?? ''
       original[key] = control.value
@@ -3060,7 +3064,8 @@ function maintenanceEditor(item, dirs, send, reload) {
   keep.onchange = loadFields
   loadFields()
   const metadata = h('div', { class: 'field-grid' }, field('分类', category), field('领域专题', topic))
-  const fields = h('div', { class: 'stack maintenance-edit' }, merging && field('保留项', keep), merging && outcome,
+  const fields = h('div', { class: 'stack maintenance-edit' }, advisoryWarnings(draft?.warnings),
+    merging && field('保留项', keep), merging && outcome,
     !taxonomy && field('标题', title), metadata, field('标签', tags), !taxonomy && field('摘要', summary),
     !taxonomy && !item.truncated && field('正文', content),
     item.redacted && !taxonomy && notice('含脱敏内容，请核对原文。替换正文时须手动填写完整内容。'))
@@ -3068,15 +3073,247 @@ function maintenanceEditor(item, dirs, send, reload) {
   const modal = modalForm('编辑' + label, fields, '确认' + label, () => {
     const values = { title: title.value.trim(), category: category.value, topic: topic.value.trim() || null,
       summary: summary.value, content: content.value, tags: tags.value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean) }
+    const proposed = (draft ? draft.fields : payload.fields) || {}
     const changes = Object.fromEntries(Object.entries(values).filter(([key]) =>
-      key in (payload.fields || {}) || controls[key].value !== original[key] || (merging && key === 'content')))
+      key in proposed || controls[key].value !== original[key] || (merging && key === 'content')).map(([key, value]) =>
+      [key, draft && controls[key].value === original[key] && key in proposed ? proposed[key] : value]))
     return send(merging ? { action: 'merge', keep_id: keep.value, fields: changes } :
       { action: taxonomy ? 'apply' : 'revise', fields: changes })
   }, { reload })
   modal.dialog.classList.add('maintenance-editor')
 }
 
-function maintenanceCard(item, dirs, submit, reload) {
+const advisoryVerdicts = { supported: '符合代码', contradicted: '与代码冲突', partial: '部分符合', obsolete: '已过时', insufficient_evidence: '证据不足' }
+const advisoryActions = { keep: '保留', merge: '合并', update: '更新', archive: '归档', ignore: '忽略', uncertain: '待确认' }
+const advisorySelections = new Map()
+
+function advisoryReport(report) {
+  const verdict = report.verdict
+  const confidence = { high: '高', medium: '中', low: '低' }[report.confidence]
+  return h('section', { class: 'advisory-report' },
+    h('div', { class: 'badge-row' }, badge(advisoryVerdicts[verdict], verdict === 'supported' ? 'ok' : 'warn'),
+      badge('置信度 ' + confidence), badge('建议' + advisoryActions[report.recommended_action], 'accent'),
+      report.redacted && badge('已脱敏', 'warn')),
+    prose(report.summary),
+    report.limitations?.map(text => h('p', { class: 'muted', text: '核查限制 · ' + text })),
+    report.findings.map(({ path, lines, verification, note, snippet }) => {
+      const location = path + (lines ? ':' + lines.start + '-' + lines.end : '')
+      return h('section', { class: 'advisory-finding' },
+        h('div', { class: 'badge-row' }, h('code', { text: location }),
+          verification === 'verified' ? badge('已核验', 'ok') : badge('仅路径')),
+        prose(note), snippet && h('details', {}, h('summary', { text: '代码片段' }),
+          h('pre', {}, h('code', { text: snippet }))))
+    }))
+}
+
+function advisoryWarnings(warnings) {
+  if (!warnings?.length) return null
+  return h('details', { class: 'advisory-warnings' },
+    h('summary', { text: '核查限制与提示（' + warnings.length + ' 条）' }),
+    h('ul', {}, warnings.map(text => h('li', { text }))))
+}
+
+function reviewAdvisory(item, dirs, send, reload, draft) {
+  const { action, keep_id, warnings, advisoryRef } = draft
+  const submit = choice => send({ ...choice, advisoryRef })
+  if (['merge', 'apply', 'revise'].includes(action)) return maintenanceEditor(item, dirs, submit, reload, draft)
+  const label = advisoryActions[action]
+  const message = h('div', { class: 'stack' }, advisoryWarnings(warnings),
+    h('p', { text: action === 'ignore' ? '忽略此提案，保留原记忆。' : '软归档以下标记的记忆，保留历史版本。' }),
+    item.targets.map((row, index) => {
+      const effect = action === 'ignore' ? '保持原样' : row.id === keep_id ? '保留' : '软归档'
+      return h('div', {}, badge(effect, effect === '软归档' ? 'warn' : 'ok'), ' ', item.refs[index], ' · ', row.title)
+    }))
+  confirm('审阅建议 · ' + label, message, '确认' + label, () => submit({ action, ...(keep_id && { keep_id }) }), { reload })
+}
+
+function advisoryPanel(item, dirs, send, reload, panels) {
+  const base = maintenanceBase + '/proposals/' + item.id + '/advisory'
+  const panel = h('section', { class: 'advisory-panel', hidden: true })
+  const entry = button('AI 调研代码库', toggle, item.kind === 'conflict' ? 'advisory-highlight' : '', 'code', { 'aria-expanded': 'false' })
+  const message = h('div', { role: 'status' })
+  const content = h('div', { class: 'advisory-content' })
+  const question = h('textarea', { rows: 2, maxlength: 2000, placeholder: '可选：指定你想重点核实的代码或问题…' })
+  const follow = h('textarea', { rows: 2, maxlength: 2000, placeholder: '继续追问…', 'aria-label': '继续追问' })
+  const elapsed = h('span')
+  const phase = h('span')
+  panel.append(message, content)
+  let options, status, bindingId, timer, startedAt, selectedTurn, busy = false, revision = 0
+  const live = () => panel.isConnected && !panel.hidden
+  const active = () => ['queued', 'running'].includes(status?.job?.status)
+  const shared = { close, schedule, refresh: load, binding: () => bindingId }
+  panels.add(shared)
+
+  function close() {
+    clearTimeout(timer)
+    revision++
+    panel.hidden = true
+    entry.setAttribute('aria-expanded', 'false')
+    busy = false
+  }
+  function toggle() {
+    if (!panel.hidden) return close()
+    entry.setAttribute('aria-expanded', 'true')
+    panel.hidden = false
+    load()
+  }
+  function sync() {
+    panels.forEach(other => {
+      if (other !== shared && other.binding() === bindingId) other.refresh()
+    })
+  }
+  function schedule() {
+    clearTimeout(timer)
+    if (live() && !document.hidden && !busy && (active() || status?.busy))
+      timer = setTimeout(() => load(true), active() ? 1500 : 2500)
+  }
+  function errorMessage(error) {
+    if (error.status === 409) return '共享会话正忙或调研已失效，请稍后重试或重新调研。'
+    if (error.status === 404) return '提案或作业已失效，请重新调研。'
+    if (error.status === 403) return '此目录已不可用，请检查绑定和访问范围。'
+    if (error.status === 429) return '调研队列已满，请稍后重试。'
+    if (error.status === 503) return '当前没有可用的只读 Agent，请检查后台配置。'
+    return '调研请求失败，请稍后重试。'
+  }
+  async function load(poll = false, warning = '') {
+    if (!live() || busy || (poll && document.hidden)) return
+    const token = ++revision
+    busy = true
+    clearTimeout(timer)
+    const wasActive = active()
+    try {
+      if (!poll) {
+        if (!options) message.replaceChildren(notice('正在检查可用目录和 Agent…'))
+        const next = await api(base + '/options')
+        if (token !== revision) return
+        options = next
+        const saved = advisorySelections.get(item.id)
+        const selected = options.bindings.find(b => b.bindingId === saved) || (!options.requiresSelection && options.bindings[0])
+        bindingId = selected?.bindingId
+        status = undefined
+      }
+      if (bindingId) {
+        const next = await api(query(base, { bindingId, jobId: poll && active() && status.job.jobId }))
+        if (token !== revision) return
+        status = next
+        const selected = options.bindings.find(b => b.bindingId === bindingId)
+        selected.session.turns = status.turns
+      }
+      message.replaceChildren(...(warning ? [notice(warning, 'warn')] : []))
+      if (!poll || !active()) render()
+      if (wasActive && !active() && poll) sync()
+      if (active()) updateProgress()
+    } catch (error) {
+      if (token !== revision) return
+      message.replaceChildren(notice(errorMessage(error), 'warn'))
+      if ([403, 404].includes(error.status)) {
+        status = undefined
+        content.replaceChildren()
+      }
+    } finally {
+      if (token === revision) { busy = false; schedule() }
+    }
+  }
+  async function post(action, data) {
+    if (busy || !live()) return
+    busy = true
+    clearTimeout(timer)
+    const token = revision
+    try {
+      const result = await write(base + '/' + action, 'POST', data)
+      if (token !== revision) return
+      message.replaceChildren()
+      if (action === 'prefill') return reviewAdvisory(item, dirs, send, reload, result)
+      if (action === 'reset' || action === 'cancel') {
+        selectedTurn = undefined
+        busy = false
+        await load()
+      } else {
+        startedAt = Date.now()
+        selectedTurn = undefined
+        question.value = follow.value = ''
+        status = { ...status, job: result, busy: true }
+        render()
+      }
+      sync()
+    } catch (error) {
+      if (token !== revision) return
+      const warning = errorMessage(error)
+      if (error.status === 409) {
+        busy = false
+        await load(false, action === 'prefill' ? '代码或提案已变化，建议重新调研' : warning)
+      } else message.replaceChildren(notice(warning, 'warn'))
+    } finally {
+      if (token === revision) { busy = false; schedule() }
+    }
+  }
+  function updateProgress() {
+    startedAt ??= Date.now()
+    phase.textContent = status.job.status === 'queued' ? '排队中' : '调研中'
+    elapsed.textContent = '已耗时 ' + Math.floor((Date.now() - startedAt) / 1000) + ' 秒'
+  }
+  function start(followUp) {
+    const text = (followUp ? follow : question).value.trim()
+    if (followUp && !text) return follow.focus()
+    advisorySelections.set(item.id, bindingId)
+    return post(followUp ? 'follow-up' : 'start', { bindingId, requestId: crypto.randomUUID?.() || crypto.getRandomValues(new Uint32Array(4)).join('-'),
+      expectedVersion: item.version, expectedConfigHash: options.configHash, ...(text && { question: text }),
+      ...(followUp && { sessionGeneration: status.sessionGeneration, expectedTurn: status.turns }) })
+  }
+  function render() {
+    const { bindings, available, unavailableReason, scopeNotice } = options
+    const directory = bindings.find(b => b.bindingId === bindingId)
+    const picker = bindings.length > 1 || options.requiresSelection ? field('调研目录', select([['', '请选择调研目录'], ...bindings.map(b => [b.bindingId,
+      [b.projectName, shortPath(b.path), b.session.turns && '已复用 ' + b.session.turns + ' 轮'].filter(Boolean).join(' · ')])], bindingId || '',
+    { disabled: active(), onchange: event => {
+      advisorySelections.set(item.id, event.target.value)
+      selectedTurn = undefined
+      load()
+    } })) : directory && h('div', { class: 'advisory-directory' }, directory.projectName, ' · ', pathLabel(directory.path))
+    const scope = scopeNotice && notice(item.targets[0].scope_type === 'global' ? '全局记忆仅核查所选代码库。' : scopeNotice)
+    const disabled = !available || !status || status.busy || status.turns >= status.maxTurns
+    const reason = !available ? (unavailableReason === 'no_binding' ? '请先绑定本机项目目录，并检查允许访问的范围。' :
+      '请安装并配置 pi、claude 或 opencode。Codex / Gemini 暂不支持代码库只读调研。') :
+      status?.busy && !active() ? '同目录的其他提案正在调研，请稍后再试。' :
+        status?.turns >= status?.maxTurns ? '已达到共享会话轮次上限，请重置会话。' : ''
+    const engine = [options.provider, options.model || '默认模型'].join(' · ')
+    const startButton = button('开始调研', () => start(false), 'primary', null, { disabled })
+    const nodes = [picker, scope, reason && notice(reason, 'warn')]
+    if (active()) {
+      updateProgress()
+      nodes.push(h('div', { class: 'advisory-progress' }, h('div', { class: 'maintenance-meta' }, phase, engine, elapsed),
+      h('progress', { 'aria-label': '调研进度' }), button('取消调研', () => post('cancel', {
+        jobId: status.job.jobId, sessionGeneration: status.sessionGeneration,
+      }), 'danger')))
+    } else {
+      startedAt = undefined
+      const outcome = { failed: '调研失败，请检查 Agent 配置或重试。', canceled: '调研已取消。', interrupted: '调研已中断，请重置会话。', stale: '代码或提案已变化，建议重新调研' }
+      if (outcome[status?.job?.status]) nodes.push(notice(outcome[status.job.status], 'warn'))
+      if (status?.stale) nodes.push(notice('代码或提案已变化，建议重新调研', 'warn'))
+      if (status?.latest) {
+        const current = status.history.find(turn => turn.turn === selectedTurn) || status.latest
+        if (status.history.length > 1) nodes.push(field('调研记录', select(status.history.map(turn => [String(turn.turn),
+          '第 ' + turn.turn + ' 轮' + (turn.turn === status.latest.turn ? ' · 最新' : '')]), String(current.turn),
+        { onchange: event => { selectedTurn = Number(event.target.value); render() } })))
+        nodes.push(advisoryReport(current.report))
+        if (current.turn === status.latest.turn && status.canPrefill) nodes.push(actions(button('按建议预填并审阅', () => post('prefill', {
+          expectedVersion: item.version, bindingId, sessionGeneration: status.sessionGeneration, expectedTurn: status.latest.turn,
+        }), 'primary')))
+      }
+      if (status?.canFollowUp) nodes.push(h('div', { class: 'advisory-input' }, follow, button('继续追问', () => start(true))))
+      else nodes.push(h('div', { class: 'advisory-input' }, question, startButton))
+    }
+    if (status && options.provider) nodes.push(h('div', { class: 'advisory-session' },
+      h('span', { text: engine + ' · 共享会话第 ' + status.turns + '/' + status.maxTurns + ' 轮（同次整理、同目录提案共享上下文）' }),
+      button('重置会话', () => confirm('重置共享会话？', '将清空当前共享会话下所有提案的调研记录和上下文。', '确认重置',
+        () => post('reset', { bindingId, sessionGeneration: status.sessionGeneration, expectedTurn: status.turns })),
+      'ghost', null, { disabled: !status.canReset || !status.turns })))
+    content.replaceChildren(...nodes.filter(Boolean))
+  }
+  return { entry, panel }
+}
+
+function maintenanceCard(item, dirs, submit, reload, panels) {
   const { targets, refs, payload, displayAction: action } = item
   const first = targets[0]
   const send = choice => submit('proposals/' + item.id + '/resolve', { expectedVersion: item.version, ...choice })
@@ -3126,8 +3363,9 @@ function maintenanceCard(item, dirs, submit, reload) {
       { action: 'keep', keep_id: row.id })))
     options.push(button('合并编辑', edit, '', null, { disabled: item.truncated }))
   }
+  const advisory = advisoryPanel(item, dirs, send, reload, panels)
   return h('article', { class: 'panel maintenance-record', 'data-action': action }, heading, labels,
-    h('p', { class: 'maintenance-reason', text: item.rationale }), comparison, actions(options))
+    h('p', { class: 'maintenance-reason', text: item.rationale }), comparison, actions(options, advisory.entry), advisory.panel)
 }
 
 function maintenanceReport(run) {
@@ -3139,7 +3377,7 @@ function maintenanceReport(run) {
     data.interrupted && '第 ' + data.interrupted + ' 次调用中断', data.partial && '部分完成', run.error_message].filter(Boolean).join(' · ')
 }
 
-function maintenanceWorkbench(run, items, dirs, submit, reload, focusProject) {
+function maintenanceWorkbench(run, items, dirs, submit, reload, focusProject, panels) {
   const list = h('div', { class: 'maintenance-list' })
   const counts = Object.fromEntries(Object.keys(maintenanceActions).map(action => [action, items.filter(item => item.displayAction === action).length]))
   const safe = items.filter(item => item.safeBatchEligible)
@@ -3174,8 +3412,10 @@ function maintenanceWorkbench(run, items, dirs, submit, reload, focusProject) {
   function filter(key) {
     state.maintenanceAction = key
     tabs.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.action === key)))
+    panels.forEach(panel => panel.close())
+    panels.clear()
     const visible = items.filter(item => !key || item.displayAction === key)
-    list.replaceChildren(...(visible.length ? visible.map(item => maintenanceCard(item, dirs, submit, reload)) :
+    list.replaceChildren(...(visible.length ? visible.map(item => maintenanceCard(item, dirs, submit, reload, panels)) :
       [h('p', { class: 'muted', text: '此类型暂无待裁决提案' })]))
   }
   filter(counts[state.maintenanceAction] ? state.maintenanceAction : '')
@@ -3281,14 +3521,23 @@ async function maintenancePage(route) {
     [fmt(run.created_at), run.provider, (focus ? items.filter(item => item.run_id === run.id).length : run.pendingCount) + ' 条待审',
       run.stalePendingCount ? run.stalePendingCount + ' 条失效' : ''].filter(Boolean).join(' · ')]), current.id,
     { onchange: event => { state.maintenanceRunId = event.target.value; state.maintenanceAction = ''; reload() } }))
-  const workbench = current ? maintenanceWorkbench(current, items.filter(item => item.run_id === current.id), dirs, submit, reload, focus) :
+  const panels = new Set()
+  const workbench = current ? maintenanceWorkbench(current, items.filter(item => item.run_id === current.id), dirs, submit, reload, focus, panels) :
     h('p', { class: 'muted', text: '暂无待裁决提案' })
   const records = h('details', { class: 'panel maintenance-history' }, h('summary', { text: '运行历史记录' }), runs.map(run =>
     h('div', { class: 'maintenance-history-row' }, h('div', { class: 'maintenance-meta' }, dateLabel(run.created_at),
       badge(run.trigger === 'scheduled' ? '定时' : '手动'), h('span', { text: maintenanceReport(run) })),
     run.coverage.summary && h('p', { text: run.coverage.summary.slice(0, 180) }))))
   return resultPage([header, h('div', { class: 'maintenance-page' }, banner, progress, policy, switcher, workbench, records)], focus?.name, () => {
-    state.maintenanceVisibility = poll
+    state.closeAdvisories = () => {
+      panels.forEach(panel => panel.close())
+      clearTimeout(timer)
+      state.closeAdvisories = state.maintenanceVisibility = undefined
+    }
+    state.maintenanceVisibility = () => {
+      poll()
+      panels.forEach(panel => panel.schedule())
+    }
     poll()
   })
 }

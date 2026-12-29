@@ -869,6 +869,28 @@ summary::marker { color: var(--muted); }
 .maintenance-history-row { padding-top: 10px; border-top: 1px solid var(--line); }
 .maintenance-history-row p { margin-top: 4px; }
 .maintenance-editor { width: 660px; }
+.maintenance-record button, .maintenance-editor button { white-space: nowrap; }
+button.advisory-highlight { color: var(--brand-text); background: var(--brand-soft); border-color: var(--brand); }
+button.advisory-highlight:hover:not(:disabled) { background: var(--hover); }
+.advisory-panel { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--subtle); }
+.advisory-content, .advisory-report, .advisory-finding, .advisory-progress {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; font-size: 13px;
+}
+.advisory-panel [role='status']:not(:empty) { margin-bottom: 10px; }
+.advisory-panel select, .advisory-panel textarea, .advisory-panel progress { width: 100%; min-width: 0; max-width: 100%; }
+.advisory-panel progress { accent-color: var(--brand); }
+.advisory-directory, .advisory-session { color: var(--muted); font-size: 12px; }
+.advisory-input, .advisory-session { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.advisory-input textarea { flex: 1 1 240px; min-height: 56px; }
+.advisory-session { border-top: 1px solid var(--control-line); padding-top: 8px; justify-content: space-between; }
+.advisory-session span { flex: 1 1 240px; }
+.advisory-finding { padding-top: 10px; border-top: 1px solid var(--line); gap: 6px; }
+.advisory-finding code { font: 12px/1.65 var(--mono); overflow-wrap: anywhere; }
+.advisory-finding pre { margin: 8px 0 0; padding: 10px; border-radius: 6px; background: var(--solid); white-space: pre-wrap; }
+.advisory-progress button { justify-self: start; }
+.advisory-warnings { padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--subtle); font-size: 12px; color: var(--muted); }
+.advisory-warnings summary { cursor: pointer; font-weight: 500; color: var(--ink); }
+.advisory-warnings ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 4px; }
 .maintenance-edit { gap: 12px; }
 .maintenance-edit textarea[rows='3'] { min-height: 76px; }
 @media (max-width: 720px) {
@@ -877,6 +899,8 @@ summary::marker { color: var(--muted); }
   .maintenance-header .page-head p { font-size: 12px; }
   .maintenance-header button, .maintenance-page button { padding-inline: 8px; font-size: 12px; }
   .maintenance-page .actions { gap: 6px; }
+  .advisory-panel { padding: 10px; }
+  .advisory-input button, .advisory-session button { margin-left: auto; }
   .maintenance-page .panel { padding: 12px; }
   .maintenance-page .maintenance-policy .panel-body { padding-inline: 0; }
   .maintenance-choices, .maintenance-merge { grid-template-columns: minmax(0, 1fr); }

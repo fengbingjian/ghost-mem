@@ -15,6 +15,7 @@ Initial release of GhostMem `0.1.0`.
 - Bulk document import with managed staging, verified chunk uploads, pasted text, coverage reports, editable drafts and atomic human approval. Settings select the background CLI, model, timeout and default directory.
 - Background agents receive only allowlisted environment variables and must pass subcommand-specific safety checks. Directory imports exclude the GhostMem state tree.
 - The automation worker schedules scans independently of daemon lease renewal. Interrupted model calls count toward the budget and require a new scan to retry.
+- Pending maintenance proposals now support read-only codebase investigations with pi, Claude and OpenCode. Related proposals and follow-ups share a private native session. Review verified evidence and prefill a draft for human confirmation, including in local `--no-auth` mode.
 - Maintenance preserves unresolved conflicts across scans and applies the same eligibility checks to the review list and batch approval.
 - Scheduled and manual maintenance groups redacted local snapshots for read-only agent exploration. Review numbered merges, updates, archives and conflicts by run, with local duplicate detection and safe batch approval for disjoint metadata changes.
 - Ignore all remaining proposals in a run with one version-checked transaction that leaves memories, history and projections intact.

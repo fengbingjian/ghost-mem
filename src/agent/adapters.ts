@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { delimiter, extname, isAbsolute, join, resolve } from 'node:path'
-import { AgentError, type AgentExecutionMode, type AgentProvider } from './types.js'
+import { AgentError, type AgentExecutionMode, type AgentProvider, type AgentSession } from './types.js'
 
 export type AdapterFile = { relativePath: string; content: string }
 export type AdapterInvocation = {
@@ -24,15 +24,27 @@ export const adapters: Record<AgentProvider, {
   gemini: { binary: 'gemini', helpArgs: ['--help'], requiredHelp: ['-p', '--output-format', '--approval-mode', 'plan'] },
 }
 
-export function supportsMode(provider: AgentProvider, mode: AgentExecutionMode) {
-  return mode === 'stdin' || (mode === 'explore-readonly' && ['pi', 'claude', 'opencode'].includes(provider))
+export const macSandbox = '/usr/bin/sandbox-exec'
+
+export function supportsMode(provider: AgentProvider, mode: AgentExecutionMode, platform = process.platform) {
+  // Pi can migrate project commands and lock project settings before its tool allowlist takes effect.
+  if (provider === 'pi' && mode === 'advisory-readonly') return platform === 'darwin' && executable(macSandbox)
+  return mode === 'stdin' || ((mode === 'explore-readonly' || mode === 'advisory-readonly') && ['pi', 'claude', 'opencode'].includes(provider))
 }
 
-export function requiredHelp(provider: AgentProvider, mode: AgentExecutionMode) {
-  if (!supportsMode(provider, mode))
+export function requiredHelp(provider: AgentProvider, mode: AgentExecutionMode, platform = process.platform) {
+  if (!supportsMode(provider, mode, platform))
     throw new AgentError('unsafe_provider', provider + ' does not have a verified read-only file tool allowlist for ' + mode)
   const flags = adapters[provider].requiredHelp
   if (mode === 'stdin') return flags
+  if (mode === 'advisory-readonly') {
+    switch (provider) {
+      case 'pi': return ['--print', '--mode', 'json', '--tools', '--session-dir', '--session-id', ...PI_DENY.slice(2)]
+      case 'claude': return ['-p', '--output-format', 'json', '--tools', '--allowedTools', '--strict-mcp-config',
+        '--mcp-config', '--session-id', '--resume', '--setting-sources', '--disable-slash-commands']
+      case 'opencode': return [...flags, 'json', '--session']
+    }
+  }
   switch (provider) {
     case 'pi': return flags.map(flag => flag === '--no-tools' ? '--tools' : flag)
     case 'claude': return [...flags, '--allowedTools']
@@ -71,9 +83,22 @@ function copyIfPresent(files: AdapterFile[], sourcePath: string, relativePath: s
   if (content !== undefined) files.push({ relativePath, content })
 }
 
+export function defaultModel(provider: AgentProvider, source: NodeJS.ProcessEnv) {
+  const home = source.HOME || source.USERPROFILE || ''
+  const settings = provider === 'pi' ? readSafeJson(join(source.PI_CODING_AGENT_DIR || join(home, '.pi', 'agent'), 'settings.json'))
+    : provider === 'claude' ? readSafeJson(join(source.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'settings.json'))
+      : readSafeJson(source.OPENCODE_CONFIG || join(source.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'opencode.json'))
+  const model = provider === 'pi' ? (settings?.defaultProvider && settings.defaultModel ? settings.defaultProvider + '/' + settings.defaultModel : '')
+    : provider === 'claude' ? source.ANTHROPIC_MODEL || settings?.model : settings?.model
+  return typeof model === 'string' && /^(?!-)[A-Za-z0-9._:/@#-]{1,200}$/.test(model) ? model : ''
+}
+
 export function adapterInvocation(provider: AgentProvider, work: string, model: string, prompt: string, source?: NodeJS.ProcessEnv,
-  mode: AgentExecutionMode = 'stdin'): AdapterInvocation {
-  const explore = mode === 'explore-readonly'
+  mode: AgentExecutionMode = 'stdin', session?: AgentSession): AdapterInvocation {
+  const advisory = mode === 'advisory-readonly'
+  const explore = mode !== 'stdin'
+  if (advisory && (!session || (!session.id && (provider !== 'opencode' || session.resume))))
+    throw new AgentError('invalid_request', 'Missing advisory session')
   const help = requiredHelp(provider, mode)
   const modelArgs = model ? ['--model', model] : []
   const home = source?.HOME || source?.USERPROFILE || ''
@@ -91,7 +116,8 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
         }
       }
       return {
-        args: ['--print', '--mode', 'json', ...PI_DENY.filter(flag => !explore || flag !== '--no-tools'),
+        args: ['--print', '--mode', 'json', ...PI_DENY.filter(flag => !(explore && flag === '--no-tools') && !(advisory && flag === '--no-session')),
+          ...(advisory ? ['--session-dir', session!.dir, '--session-id', session!.id!] : []),
           ...(explore ? ['--tools', 'read,grep,find,ls'] : []), ...modelArgs],
         stdin: prompt, files, requiredHelp: help,
       }
@@ -132,7 +158,9 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
           files.push({ relativePath: 'home/.claude.json', content: JSON.stringify({ oauthAccount: rootCfg.oauthAccount }) })
       }
       return {
-        args: ['-p', '--output-format', 'json', '--no-session-persistence', '--tools', explore ? 'Read,Glob,Grep' : '',
+        args: ['-p', '--output-format', 'json',
+          ...(advisory ? ['--setting-sources', 'user', '--disable-slash-commands', session!.resume ? '--resume' : '--session-id', session!.id!]
+            : ['--no-session-persistence']), '--tools', explore ? 'Read,Glob,Grep' : '',
           ...(explore ? ['--allowedTools', 'Read', 'Glob', 'Grep'] : []), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...modelArgs],
         stdin: prompt, files, requiredHelp: help,
       }
@@ -151,7 +179,7 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
     }
     case 'opencode': {
       const task = explore ? 'TASK.md' : 'prompt.md'
-      const files: AdapterFile[] = [{ relativePath: 'work/' + task, content: prompt }]
+      const files: AdapterFile[] = [{ relativePath: (advisory ? 'prompt/' : 'work/') + task, content: prompt }]
       const dataBase = source?.XDG_DATA_HOME || (home ? join(home, '.local', 'share') : '')
       if (dataBase) copyIfPresent(files, join(dataBase, 'opencode', 'auth.json'), 'data/opencode/auth.json')
       const cfgPath = source?.OPENCODE_CONFIG || (home ? join(source?.XDG_CONFIG_HOME || join(home, '.config'), 'opencode', 'opencode.json') : '')
@@ -178,7 +206,8 @@ export function adapterInvocation(provider: AgentProvider, work: string, model: 
         }),
       })
       return {
-        args: ['run', '--standalone', '--format', 'json', '--agent', 'ghostmem-readonly', '--archived', ...modelArgs, '--file', join(work, task), OPENCODE_PROMPT_MESSAGE],
+        args: ['run', '--standalone', '--format', 'json', '--agent', 'ghostmem-readonly', '--archived',
+          ...(advisory && session!.resume ? ['--session', session!.id!] : []), ...modelArgs, '--file', join(work, task), OPENCODE_PROMPT_MESSAGE],
         stdin: '', files, requiredHelp: help,
       }
     }

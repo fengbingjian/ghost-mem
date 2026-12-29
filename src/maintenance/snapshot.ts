@@ -25,7 +25,7 @@ export function memoryNumber(index: number) {
   return 'M' + String(index + 1).padStart(3, '0')
 }
 
-function sanitize(value: string, machine: string) {
+export function sanitize(value: string, machine: string) {
   return redact(value).replaceAll(home, '[REDACTED]').replaceAll(machine, '[REDACTED]')
     .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[REDACTED]')
 }

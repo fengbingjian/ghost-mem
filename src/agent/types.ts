@@ -4,7 +4,7 @@ import { categoryIds, type Category } from '../taxonomy.js'
 export const agentProviders = ['pi', 'claude', 'codex', 'opencode', 'gemini'] as const
 export type AgentProvider = (typeof agentProviders)[number]
 export type AgentProviderSelection = 'auto' | AgentProvider
-export const agentProtocols = ['import', 'maintenance'] as const
+export const agentProtocols = ['import', 'maintenance', 'advisory'] as const
 export type AgentProtocol = (typeof agentProtocols)[number]
 
 const categorySchema = z.enum(categoryIds as [Category, ...Category[]])
@@ -83,11 +83,32 @@ export const maintenanceOutputSchema = z.strictObject({
 export type MaintenanceOperation = z.output<typeof maintenanceOperationSchema>
 export type MaintenanceOutput = z.output<typeof maintenanceOutputSchema>
 
+export const advisoryOutputSchema = z.strictObject({
+  schema: z.literal('ghostmem.advisory.v1'),
+  verdict: z.enum(['supported', 'contradicted', 'partial', 'obsolete', 'insufficient_evidence']),
+  recommended_action: z.enum(['keep', 'merge', 'update', 'archive', 'ignore', 'uncertain']),
+  confidence: z.enum(['low', 'medium', 'high']),
+  summary: z.string().trim().min(1).max(2000),
+  findings: z.array(z.strictObject({
+    path: z.string().min(1).max(512),
+    lines: z.strictObject({ start: z.int().positive(), end: z.int().positive() })
+      .refine(lines => lines.start <= lines.end).optional(),
+    snippet: z.string().min(1).max(600).optional(),
+    note: z.string().trim().min(1).max(800),
+  })).max(12),
+  suggested_keep_ref: memoryRef.optional(),
+  suggested_fields: revisionFieldsSchema.optional(),
+  limitations: z.array(z.string().trim().min(1).max(800)).max(5).optional(),
+})
+export type AdvisoryOutput = z.output<typeof advisoryOutputSchema>
+export type AgentSession = { dir: string; id?: string; resume?: boolean }
+
 export type AgentProtocolOutput = {
+  advisory: AdvisoryOutput
   import: ImportOutput
   maintenance: MaintenanceOutput
 }
-export type AgentExecutionMode = 'stdin' | 'explore-readonly'
+export type AgentExecutionMode = 'stdin' | 'explore-readonly' | 'advisory-readonly'
 export type SnapshotFile = { relativePath: string; content: string }
 export type AgentOutputContext = {
   targets?: readonly AgentTarget[]
@@ -108,6 +129,8 @@ export type AgentOutput<P extends AgentProtocol = AgentProtocol> = {
   result: AgentProtocolOutput[P]
   exitCode: 0
   stderrTail: string
+  nativeSessionId?: string
+  effectiveModel?: string
 }
 
 export type AgentRunRequest<P extends AgentProtocol = AgentProtocol> = {
@@ -120,10 +143,16 @@ export type AgentRunRequest<P extends AgentProtocol = AgentProtocol> = {
   runId?: string
   signal?: AbortSignal
   beforeDispatch?: () => void
+  beforeSessionSave?: (result: AdvisoryOutput) => void
+  stageSession?: (commit: () => () => void) => void
   context?: AgentOutputContext
+  repoDir?: string
+  session?: AgentSession
 } & (P extends 'import'
   ? { protocol: 'import'; mode: 'stdin'; snapshotFiles?: never }
-  : { protocol: 'maintenance'; mode: 'explore-readonly'; snapshotFiles: readonly SnapshotFile[] })
+  : P extends 'maintenance'
+    ? { protocol: 'maintenance'; mode: 'explore-readonly'; snapshotFiles: readonly SnapshotFile[] }
+    : { protocol: 'advisory'; mode: 'advisory-readonly'; snapshotFiles?: never })
 
 export type AgentCapabilities = {
   provider: AgentProvider

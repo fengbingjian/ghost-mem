@@ -71,6 +71,7 @@ The adapters in `src/agent/` use an isolated owner-only `agent-runs/<run-id>/` d
 | --- | --- | --- |
 | `stdin` (bulk import) | pi, Claude, Codex, OpenCode, Gemini | Existing tool-free import configuration |
 | `explore-readonly` (maintenance) | pi, Claude, OpenCode | Native file read, search and listing tools over a sealed `work/` snapshot |
+| `advisory-readonly` (proposal review) | pi (protected macOS only), Claude, OpenCode | Read-only tools in the authorized live repository, with private native history |
 
 Exploration rejects Codex and Gemini before preflight and dispatch. Codex read-only mode does not establish a shell ban. Gemini's exclusive allowlist semantics remain unverified. Native tool settings do not establish an OS-level read boundary. The runner records the owner PID and creation time in a private `.owner.json` for each run and probe. It reclaims dead owners and unmarked directories older than 60 seconds without following symlinks.
 
@@ -91,6 +92,29 @@ The daemon's automation worker checks `src/automation/schedule.ts` independently
 `src/maintenance/api.ts` exposes authenticated run history, scopes, pending counts, coverage and proposal filters by run and kind. The dashboard groups numbered operations by run. `src/maintenance/review.ts` checks the run's authorized scopes, current visibility, status and versions before applying changes. Only matching proposals from successfully completed groups supersede earlier suggestions. Unresolved conflicts survive when omitted. Safe batch approval requires one run, exclusive targets across all pending reviews and metadata-only changes. Episodic memories must have a null topic. Invalid topic operations are skipped and counted in coverage. Core changes use the normal history and archival paths before projection sync.
 
 Run responses include `pendingCount`, `stalePendingCount` and `pendingDigest`. The digest is SHA-256 over the JSON array of pending [id, version] pairs ordered by ID and version. `POST /api/maintenance/runs/:id/ignore-all` checks `expectedRunVersion`, `expectedPendingCount` and `expectedPendingDigest` in one immediate transaction. Any mismatch returns 409. Success ignores every pending proposal, including stale or invisible targets, and finishes the run. Single and bulk ignores skip memory writes and projection sync. Project focus offers bulk ignore only for runs scoped exclusively to that project.
+
+### Codebase advisory
+
+```mermaid
+flowchart LR
+  Card[Maintenance proposal] --> API[advisory/api.ts]
+  API --> Manager[manager.ts]
+  Manager --> Context[context.ts and review.ts]
+  Context --> DB[(Read-only proposal and memory queries)]
+  Manager --> Runner[AgentRunner and agent/session.ts]
+  Runner --> Repo[Bound repository]
+  Runner --> Protocol[protocol.ts]
+  Protocol --> Store[store.ts and private session files]
+  API --> Draft[Prefill draft]
+  Draft --> Human[Human confirmation]
+  Human --> Resolve[Existing resolve transaction]
+```
+
+The UI owns one asynchronous worker with five waiting slots. Card polling pauses while hidden. The seven advisory routes share Host, Origin, authentication and CSRF checks. In local `--no-auth` mode the UI obtains a per-process CSRF token from `GET /api/auth/session` and sends it on writes. The five advisory POST routes require this token and accept at most 16 KiB per JSON body. Final `/resolve` requests carrying `advisoryRef` also require the token before source verification. Manual review retains its existing request policy. Context checks active proposal versions, scope, machine visibility, explicit bindings and canonical paths under allowed roots. The protocol validates `ghostmem.advisory.v1`, redacts text and checks evidence against real files. Status uses file size, modification time and inode. Evidence checks read each file once with a 16 MiB total budget. Prefill returns the validated fields and an advisory reference. Final confirmation rechecks the reference, binding, versions and SHA-256 fingerprints before the review transaction. Advisory jobs leave SQLite and pending digests untouched.
+
+`agent-sessions/advisory/<sessionKey>/` uses a hash of run ID, binding ID, provider and model. A shared `manifest.json` records generation, up to 12 turns, native identity, effective model and job state. When the configured model is blank, the runner resolves the CLI default and verifies the actual model against native history. A changed default selects a different session. An unverifiable model permits a report only, with no native reuse. Each `proposals/<proposalId>.json` contains the latest report and history. Private directories use 0700 and atomic files use 0600. Process and file locks serialize updates. Reset advances the generation and clears all reports and native history. Collection handles interrupted jobs, ended runs, invalid bindings, 24 hours idle, seven days maximum age and a 256 MiB total budget.
+
+Each turn has its own `agent-runs/<turnId>/` for temporary credentials, configuration and prompts. The runner validates every matching Pi or Claude JSONL record and rejects credential keys. OpenCode 2.6.7 requires user_version 0 and restricts populated tables to the verified allowlist before taking a consistent database snapshot. Native history may contain source code read by the agent. On macOS the runner denies repository writes through sandbox-exec, including temporary project settings locks and Pi command migrations. Pi advisory requires executable `/usr/bin/sandbox-exec` on macOS. Linux and hosts without this protection return `unsafe_provider` for explicit Pi advisory and skip Pi in auto selection. Pi import and snapshot exploration remain available. Independent capability probes recheck private directory ancestry before cleanup. The worker publishes staged history and reports under the session lock and retries transient contention. Full backups select the memory database, config, machine file and backup manifest explicitly. The session and run directories stay outside backups.
 
 ## Shared public templates
 
@@ -166,6 +190,10 @@ Apply holds the coordination lock, re-plans inside a SQLite write transaction, a
 | `test/agent-runner.test.ts` | Five CLI adapters, isolation, selection, strict contracts, limits and cancellation |
 | `test/import-service.test.ts` | Staging, scan budgets, leases, recovery, atomic review and machine isolation |
 | `test/import-ui-api.test.ts` | Authenticated import routes, upload, settings and detached execution |
+| `test/advisory-native.mjs` | Isolated native CLI checks with a loopback model, canary recall, project configuration traps and repository integrity |
+| `test/agent-session-advisory.test.ts` | Advisory preflight, native restoration, credential isolation and repository integrity |
+| `test/maintenance-advisory.test.ts` | Shared sessions, authorization, evidence, zero SQLite writes, cancellation and prefill |
+| `test/maintenance-advisory.playwright.mjs` | Disposable desktop and mobile UI checks with fixture agents, history, manual confirmation and reset |
 | `test/maintenance-snapshot.test.ts` | Numbering, redaction, sealed directories, UTF-8 truncation, group budgets and distant comparisons |
 | `test/maintenance-proposals.test.ts` | Scope visibility, duplicate detection, multi-target merges, full edits, ignore-all and projection |
 | `test/maintenance-schedule.test.ts` | Scheduling, daemon leases, cancellation, checkpoint recovery and API guards |

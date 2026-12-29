@@ -75,7 +75,7 @@ function scopeExists(config: Config, row: MemoryRow) {
   }
 }
 
-function pending(db: DB, config: Config, metadataOnly = false) {
+function pending(db: DB, config: Config, metadataOnly = false, proposalId?: string) {
   const machine = loadMachine().machine_id
   const visible = visibleMemory(machine)
   const fields = metadataOnly ? 'id,scope_type,scope_id,tier,locality,version,status'
@@ -85,7 +85,7 @@ function pending(db: DB, config: Config, metadataOnly = false) {
     : "p.*,r.coverage_json->>'summary' AS runSummary"
   const rows = db.prepare(`SELECT ${columns},r.input_json FROM maintenance_proposals p
     JOIN automation_runs r ON r.id=p.run_id WHERE r.machine_id=? AND r.kind='maintenance'
-    AND r.status='awaiting_review' AND p.status='pending' ORDER BY r.created_at DESC,r.id DESC,p.payload_json->>'$._meta.order'`).all(machine)
+    AND r.status='awaiting_review' AND p.status='pending' AND (? IS NULL OR p.id=?) ORDER BY r.created_at DESC,r.id DESC,p.payload_json->>'$._meta.order'`).all(machine, proposalId ?? null, proposalId ?? null)
   return rows.map(row => {
     const ids: string[] = JSON.parse(String(row.target_ids_json))
     const versions: number[] = JSON.parse(String(row.expected_versions_json))
@@ -103,7 +103,11 @@ function pending(db: DB, config: Config, metadataOnly = false) {
   })
 }
 
-type Proposal = ReturnType<typeof pending>[number]
+export type Proposal = ReturnType<typeof pending>[number]
+export function loadValidProposal(db: DB, proposalId: string, config = snapshot().config) {
+  const item = pending(db, config, false, proposalId)[0]
+  return item?.valid ? item : undefined
+}
 function competingTargets(items: Proposal[]) {
   const counts = new Map<string, number>()
   for (const item of items) {
@@ -147,6 +151,14 @@ function validate(item: Proposal, choice: Decision) {
     (choice.action === 'merge' || (item.kind === 'conflict' && choice.action === 'keep')) &&
     item.target_ids.includes(choice.keep_id)) return
   throw Error('Explicit human decision required for this proposal')
+}
+
+export function validateDraft(item: Proposal, draft: unknown) {
+  const choice = decision.parse(draft)
+  validate(item, choice)
+  const fields = reviewedFields(item, choice)
+  if (item.targets[0].tier === 'episodic' && fields?.topic) conflict('Episodic memories cannot have a topic')
+  return { ...choice, fields }
 }
 
 function reviewedFields(item: Proposal, choice: Decision) {

@@ -27,6 +27,9 @@ import { allowed, type ScopeContext } from './access.js'
 import type { ConfigSnapshot } from './config.js'
 import { importApi } from './import/api.js'
 import { detectAgents } from './automation/queue.js'
+import { advisoryApi, advisoryRoute } from './maintenance/advisory/api.js'
+import { AdvisoryError } from './maintenance/advisory/context.js'
+import { AdvisoryManager } from './maintenance/advisory/manager.js'
 import { maintenanceApi } from './maintenance/api.js'
 import { scheduleTick } from './automation/schedule.js'
 import { applyWorkspaceImport } from './bundle/apply.js'
@@ -93,15 +96,16 @@ function parseJson(raw: Buffer): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HttpError(400, 'JSON object required')
   return value as Record<string, any>
 }
-async function readJson(req: IncomingMessage): Promise<Record<string, any>> {
+async function readJson(req: IncomingMessage, limit = MAX_BODY): Promise<Record<string, any>> {
+  const message = limit === MAX_BODY ? 'Request body exceeds 1 MiB. Use ghostmem import for larger bundles' : 'Request body exceeds 16 KiB'
   const declared = Number(req.headers['content-length'])
-  if (Number.isFinite(declared) && declared > MAX_BODY) { req.resume(); throw new HttpError(413, 'Request body exceeds 1 MiB. Use ghostmem import for larger bundles') }
+  if (Number.isFinite(declared) && declared > limit) { req.resume(); throw new HttpError(413, message) }
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     total += data.length
-    if (total > MAX_BODY) { req.resume(); throw new HttpError(413, 'Request body exceeds 1 MiB. Use ghostmem import for larger bundles') }
+    if (total > limit) { req.resume(); throw new HttpError(413, message) }
     chunks.push(data)
   }
   return parseJson(Buffer.concat(chunks))
@@ -179,7 +183,7 @@ function sendJson(res: ServerResponse, status: number, value: unknown) {
 }
 function sendError(res: ServerResponse, error: unknown) {
   const code = (error as { code?: string })?.code
-  const status = error instanceof HttpError ? error.status : code === 'CONFLICT' ? 409 : code === 'NOT_FOUND' ? 404 : 400
+  const status = error instanceof HttpError || error instanceof AdvisoryError ? error.status : code === 'CONFLICT' ? 409 : code === 'NOT_FOUND' ? 404 : 400
   const message = redact(error instanceof Error ? error.message : String(error))
   sendJson(res, status, { error: message, ...(error instanceof ImportConflictError && error.report ? { report: error.report } : {}) })
 }
@@ -261,9 +265,11 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
     return real
   })
   const db = openDB()
+  const advisory = new AdvisoryManager(db, allowRoots)
   const instanceId = randomUUID()
   const cookieName = `ghostmem_sid_${instanceId}`
   const bootstrapToken = token(32)
+  const localCsrf = token()
   let bootstrapUsed = false
   const testTtl = process.env.NODE_ENV === 'test' ? Number(process.env.GHOSTMEM_UI_BOOTSTRAP_TTL_MS) : NaN
   const bootstrapExpires = Date.now() + (Number.isFinite(testTtl) && testTtl > 0 && testTtl <= 600_000 ? testTtl : 600_000)
@@ -304,7 +310,11 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
     return result
   }
   function authenticate(req: IncomingMessage, mutation: boolean) {
-    if (!authEnabled) return { sid: 'no-auth', session: { proof: '', csrf: '', idle: Number.POSITIVE_INFINITY, absolute: Number.POSITIVE_INFINITY } }
+    if (!authEnabled) {
+      const csrf = req.headers['x-ghostmem-csrf']
+      if (mutation && (typeof csrf !== 'string' || !safeEqual(csrf, localCsrf))) throw new HttpError(403, 'CSRF proof required')
+      return { sid: 'no-auth', session: { proof: '', csrf: localCsrf, idle: Number.POSITIVE_INFINITY, absolute: Number.POSITIVE_INFINITY } }
+    }
     const sid = cookies(req)[cookieName]
     const session = sid ? sessions.get(sid) : undefined
     if (!sid || !session) throw new HttpError(401, 'Authentication required')
@@ -330,7 +340,7 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
       if (!authEnabled) {
         const machine = machineSnapshot(loadMachine())
-        return sendJson(res, 200, { authDisabled: true, sessionProof: '', csrfToken: '', machine, version })
+        return sendJson(res, 200, { authDisabled: true, sessionProof: '', csrfToken: localCsrf, machine, version })
       }
       const body = await readJson(req)
       const valid = !bootstrapUsed && Date.now() < bootstrapExpires && typeof body.token === 'string' && safeEqual(body.token, bootstrapToken)
@@ -343,7 +353,11 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       return sendJson(res, 200, { sessionProof: proof, csrfToken: csrf, machine, version })
     }
     const mutation = method === 'POST' || method === 'PATCH' || method === 'DELETE'
-    const auth = authenticate(req, mutation)
+    const auth = authenticate(req, mutation && (authEnabled || advisoryRoute.test(path)))
+    if (path === '/api/auth/session') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed')
+      return sendJson(res, 200, { authDisabled: !authEnabled, csrf: auth.session.csrf })
+    }
     if (path !== '/api/import') assertImportReady(db)
     if (path === '/api/auth/logout') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
@@ -776,8 +790,17 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       return sendJson(res, 200, { committed: true, machine: updated, projectionConflicts: projectionConflicts(db) })
     }
     if (path.startsWith('/api/maintenance/')) {
-      const body = mutation ? await readJson(req) : {}
-      return sendJson(res, 200, maintenanceApi(db, path, method, body, url.searchParams))
+      const route = advisoryRoute.exec(path)
+      const body = mutation ? await readJson(req, route ? 16 * 1024 : MAX_BODY) : {}
+      if (route) {
+        const result = await advisoryApi(advisory, route, method, body, url.searchParams)
+        return sendJson(res, route[2] === 'start' || route[2] === 'follow-up' ? 202 : 200, result)
+      }
+      if (!authEnabled && method === 'POST' && body.advisoryRef !== undefined && /^\/api\/maintenance\/proposals\/[^/]+\/resolve$/.test(path))
+        authenticate(req, true)
+      const result = maintenanceApi(db, path, method, body, url.searchParams, advisory)
+      if (mutation && /\/(?:resolve|ignore-all|batch-safe)$/.test(path)) advisory.reconcile()
+      return sendJson(res, 200, result)
     }
     if (path.startsWith('/api/import/')) {
       const body = mutation ? await readJson(req) : {}
@@ -847,7 +870,10 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
     clearTimeout(drain)
     process.off('SIGINT', shutdown)
     process.off('SIGTERM', shutdown)
-    try { db.close() } finally { lifecycle?.close(instanceId) }
+    try { await advisory.shutdown() } finally {
+      db.close()
+      lifecycle?.close(instanceId)
+    }
   })()
   function shutdown() {
     void close().then(() => process.exit(0), (error) => {
