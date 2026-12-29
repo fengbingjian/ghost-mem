@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
+import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { defaultConfig, projectionSchema, type Config, type Project } from '../src/config.js'
 import { buildDocuments, projectedMemoryPaths, projectionTargetPaths, renderIndex } from '../src/projection/render.js'
-import { uuid } from '../src/util.js'
+import { categories } from '../src/taxonomy.js'
+import { hash, uuid } from '../src/util.js'
 
 const cli = resolve('dist/cli.js')
 const machine = { machine_id: 'A', label: 'A', hash: '' }
@@ -47,7 +49,7 @@ function seed(title: string, content: string, options: { owner?: string; topic?:
   const id = uuid()
   db.prepare(`INSERT INTO memories(id,scope_type,scope_id,tier,category,title,content,topic,locality,machine_id,
     content_hash,fingerprint,search_text,created_at,updated_at) VALUES (?,?,?,'core',?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, options.group ? 'group' : 'project', options.owner ?? project.id, options.category ?? 'overview', title,
+    .run(id, options.group ? 'group' : options.owner === 'global' ? 'global' : 'project', options.owner ?? project.id, options.category ?? 'overview', title,
       content, options.topic ?? null, options.machine ? 'machine' : 'portable', options.machine ?? null,
       id, id, title, '2025-01-01', '2025-01-01')
   return id
@@ -69,6 +71,185 @@ beforeEach(() => {
 afterEach(() => {
   db.close()
   rmSync(root, { recursive: true, force: true })
+})
+
+test('compact always keeps the project scope above category headings', () => {
+  seed('Run', 'Build', { category: 'operations' })
+  const headings = () => documents()[0].content.match(/^#+ .+$/gm)
+  expect(headings()).toEqual(['# Current', '## 当前项目', '### 操作与工具'])
+  seed('Style', 'Format', { category: 'conventions' })
+  expect(headings()).toEqual(['# Current', '## 当前项目', '### 开发规范', '### 操作与工具'])
+  config.scopes.allow_global_read = true
+  seed('Default', 'Format', { owner: 'global', category: 'conventions' })
+  expect(headings()).toEqual(['# Current', '## 全局', '## 当前项目', '### 开发规范', '### 操作与工具'])
+  expect(documents()).toHaveLength(1)
+})
+
+test('compact counts the project scope heading before deciding whether to split', () => {
+  const id = seed('Run', 'x'.repeat(3900), { category: 'operations' })
+  const initial = documents()[0].content
+  const body = 'x'.repeat(3900 + 4000 - Buffer.byteLength(initial))
+  const update = db.prepare('UPDATE memories SET content=? WHERE id=?')
+  update.run(body, id)
+  expect(Buffer.byteLength(documents()[0].content)).toBe(4000)
+  expect(paths().get(id)).toBe('index.md')
+  update.run(body + 'x', id)
+  expect(paths().get(id)).toBe('project/operations.md')
+  expect(documents()[1].content).toContain(body + 'x')
+})
+
+test.each([
+  ['preferences', 1800, 'conventions'],
+  ['operations', 2000, 'pitfalls'],
+  ['overview', 2000, 'contracts'],
+] as const)('search favors %s (%i bytes) over a smaller %s candidate under the index budget', (first, bytes, second) => {
+  set('index_max_bytes', bytes === 1800 ? 2048 : 2200)
+  const high = seed('Priority', 'a'.repeat(bytes), { category: first })
+  const low = seed('Secondary', 'b'.repeat(300), { category: second })
+  const results = command('search', '') as { id: string; document_path: string }[]
+  const mapping = new Map(results.map(({ id, document_path }) => [id, document_path]))
+  expect(mapping.get(high)).toBe('index.md')
+  expect(mapping.get(low)).toBe('project/' + second + '.md')
+  expect(paths()).toEqual(mapping)
+})
+
+test('Web reading mode follows the first category occurrence in topic and machine documents', () => {
+  config.projection.inline_doc_max_entries = 0
+  for (const category of ['overview', 'operations', 'preferences']) {
+    seed(category, 'Topic body', { category, topic: 'Workflow' })
+    seed(category, 'Local body', { category, machine: 'A' })
+  }
+  const app = readFileSync(resolve('dist/ui/app.js'), 'utf8')
+  const reader = app.slice(app.indexOf('function readDocument('), app.indexOf('async function projectionPreview('))
+  const headings: string[] = []
+  const readDocument = runInNewContext(reader + '\nreadDocument', {
+    h: (tag: string, attrs: { text?: string }) => {
+      if (tag === 'h3') headings.push(attrs.text!)
+      return { append() {} }
+    },
+    TextEncoder,
+    button: () => null,
+    renderMarkdown: () => null,
+  })
+  const files = documents().slice(1)
+  expect(files.map((file) => file.path)).toEqual(['project/topics/workflow.md', 'local/project.md'])
+  for (const file of files) {
+    expect(file.entries.map((entry) => entry.category)).toEqual(['preferences', 'operations', 'overview'])
+    const expected = ['工作偏好', '操作与工具', '项目概览']
+    expect(file.content.match(/^### .+$/gm)).toEqual(expected.map((title) => '### ' + title))
+    headings.length = 0
+    readDocument(file, { categories }, () => {})
+    expect(headings).toEqual(expected)
+  }
+})
+
+test('MCP-only notice respects both caller limits even without a project heading', () => {
+  const preview = (maxLines: number, maxBytes: number) => buildDocuments(db, context(), machine,
+    { mcpOnly: true, maxLines, maxBytes })[0].content
+  const notice = preview(1, 2048)
+  expect(notice).toMatch(/^MCP-only 模式.*\n$/)
+  expect(preview(1, Buffer.byteLength(notice))).toBe(notice)
+  expect(preview(1, Buffer.byteLength(notice) - 1)).toBe('')
+  expect(preview(40, 16)).toBe('')
+  expect(preview(0, 2048)).toBe('')
+})
+
+test('empty and machine-only links do not create empty reference headings', () => {
+  const peer = source('Peer')
+  const check = () => {
+    for (const output of [documents()[0].content, renderIndex(db, context(), machine)])
+      expect(output).not.toMatch(/引用项目（单向只读）|### Peer/)
+  }
+  check()
+  seed('Local', 'Private', { owner: peer.id, machine: 'A', topic: 'Private' })
+  check()
+  expect(documents()[0].content).toContain('## 本机')
+  const visible = source('Visible')
+  seed('Shared', 'Portable', { owner: visible.id })
+  for (const output of [documents()[0].content, renderIndex(db, context(), machine)]) {
+    expect(output).toMatch(/## 引用项目（单向只读）[\s\S]*### Visible/)
+    expect(output).not.toContain('### Peer')
+  }
+})
+
+test('lingyuan separates global defaults from project workflows and renders only bucket headings', () => {
+  project.name = 'lingyuan'
+  config.scopes.allow_global_read = true
+  const global = seed('语言', '中文', { category: 'preferences', owner: 'global' })
+  const own = seed('PR 标题', '包含工单', { category: 'preferences' })
+  const body = '1. 检查分支\n2. 创建 PR\n\n```sh\ngit status\n```'
+  seed('新建 PR 工作流', body, { category: 'operations' })
+  seed('语音', '录音', { topic: 'voice' })
+  for (let i = 0; i < 4; i++) seed('规范' + i, '正文', { category: 'conventions' })
+  const [index, external] = documents()
+  expect(index.content).toMatch(/^# lingyuan\n\n## 全局\n\n全局为默认，项目特例优先。\n\n- \*\*语言\*\* — 中文/)
+  expect(index.content).toContain('### 操作与工具\n\n**新建 PR 工作流**\n\n' + body)
+  expect(index.content).toMatch(/## 当前项目[\s\S]*### 工作偏好[\s\S]*### 操作与工具[\s\S]*### 专题 · voice[\s\S]*### 更多文档/)
+  expect(index.content).not.toMatch(/^####|^### 新建|知识地图|核心摘要|已内联全文/m)
+  expect(index.entries.slice(0, 2).map(({ id }) => id)).toEqual([global, own])
+  expect(paths().get(global)).toBe('index.md')
+  expect(paths().get(own)).toBe('index.md')
+  expect(external.path).toBe('project/conventions.md')
+})
+
+test('split ordering and portable Hook isolation include direct links and mixed documents', () => {
+  const peer = source('Peer')
+  const group = command('group', 'create', 'Team')
+  command('group', 'add', group.id, '--project', project.id)
+  config = command('config', 'show')
+  project = config.projects[0]
+  config.scopes.allow_global_read = true
+  config.projection.inline_doc_max_entries = 0
+  seed('默认', '全局', { owner: 'global', category: 'preferences' })
+  const categories = ['preferences', 'conventions', 'operations', 'pitfalls', 'overview', 'architecture', 'contracts']
+  for (const category of categories) seed(category, '正文', { category })
+  seed('验签', '回调', { topic: '支付' })
+  seed('协作', '规则', { group: true, owner: group.id })
+  seed('上游', '正文', { owner: peer.id })
+  const hook = () => renderIndex(db, context(), machine)
+  const before = hook()
+  seed('秘密', '本机', { owner: peer.id, machine: 'A', topic: '本机专题' })
+  expect(hook()).toBe(before)
+  expect(before).toMatch(/## 全局[\s\S]*## 当前项目[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*### Peer/)
+  const [index, mixed] = documents()
+  expect(index.content).toMatch(/## 全局[\s\S]*全局与项目偏好[\s\S]*## 当前项目[\s\S]*### 专题[\s\S]*支付[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*## 本机/)
+  expect([...index.content.matchAll(/project\/([a-z]+)\.md/g)].map((match) => match[1])).toEqual(categories)
+  expect(mixed.content).toMatch(/## 全局[\s\S]*默认[\s\S]*## 当前项目[\s\S]*preferences/)
+})
+
+test('sync replaces an old managed index at the same memory revision and protects user edits', () => {
+  seed('Run', 'Build it', { category: 'operations' })
+  command('sync')
+  const expected = read()
+  const revision = () => db.prepare("SELECT value FROM meta WHERE key='memory_revision'").get()
+  const before = revision()
+  const old = '# Current\n\n## 知识地图\n'
+  editFile('index.md', old)
+  db.prepare("UPDATE managed_files SET sha256=? WHERE rel_path='.memory/index.md'").run(hash(Buffer.from(old)))
+  command('sync')
+  expect(read()).toBe(expected)
+  expect(revision()).toEqual(before)
+  editFile('index.md', 'user edit')
+  command('sync')
+  expect(read()).toBe('user edit')
+  expect(status()).toBe('conflict')
+})
+
+test('tight budgets reserve core paths and preserve search destinations for omitted topics', () => {
+  config.projection.index_max_lines = 40
+  config.projection.index_max_bytes = 2048
+  config.projection.inline_doc_max_entries = 0
+  const core = seed('Rule', 'Body', { category: 'operations' })
+  const topics = Array.from({ length: 80 }, (_, i) => seed('Keyword ' + i, 'Body', { topic: '支付流程' + i }))
+  const [index, ...external] = documents()
+  expect(index.content).toContain('project/operations.md')
+  expect(index.content).toContain('另有文档未列出')
+  expect(index.content).toContain('支付流程')
+  expect(index.content.trimEnd().split('\n').length).toBeLessThanOrEqual(40)
+  expect(Buffer.byteLength(index.content)).toBeLessThanOrEqual(2048)
+  const mapping = paths()
+  expect(mapping.get(core)).toBe('project/operations.md')
+  for (const id of topics) expect(mapping.get(id)).toBe(external.find((doc) => doc.entries[0].id === id)?.path)
 })
 
 test('legacy defaults and strict YAML/CLI bounds', () => {
@@ -162,10 +343,10 @@ test('59 memories, topology and machine isolation share one deterministic disk a
   const docs = documents()
   const projectionMs = performance.now() - start
   expect(docs.length).toBeLessThan(17)
-  expect(docs[0].content).toContain('59 条核心记忆')
+  expect(docs[0].content).not.toContain('59 条核心记忆')
   expect(docs[0].entries.some((entry) => entry.read_only)).toBe(true)
-  expect(docs[0].content).toContain('来自项目 Source · 单向只读引用')
-  expect(docs[0].content).not.toContain('row-14-0')
+  expect(docs[0].content).toContain('### Source')
+  expect(docs[0].content.split('## 本机')[0]).not.toContain('row-14-0')
   expect(docs.some(({ path }) => path === 'groups/team/members.md')).toBe(true)
   expect(docs.some(({ path }) => path.startsWith('local/links/'))).toBe(true)
   expect(Buffer.byteLength(docs[0].content)).toBeLessThanOrEqual(12288)
@@ -205,7 +386,7 @@ test('project and group take priority, linked sources alternate, local records s
   expect(mapping.get(local)).toBe('local/project.md')
   expect(mapping.has(other)).toBe(false)
   const index = documents()[0].content
-  expect(index).toContain('来自项目 Alpha')
+  expect(index).toContain('### Alpha')
   expect(index).not.toContain('links/beta-')
   expect(index).not.toContain('1234567890')
   expect(index).not.toContain('## 核心摘要')

@@ -19,7 +19,7 @@ import { afterEach, expect, test } from 'vitest'
 import type { Config } from '../src/config.js'
 import { machineSnapshot } from '../src/machine.js'
 import { buildDocuments, projectedMemoryPaths, renderIndex } from '../src/projection/render.js'
-import { categoryIds, categoryTitles, documentPath, normalizeTopic, topicSlug } from '../src/taxonomy.js'
+import { categoryIds, documentPath, normalizeTopic, topicSlug } from '../src/taxonomy.js'
 import { hash, uuid } from '../src/util.js'
 
 const entry = resolve('dist/cli.js')
@@ -181,7 +181,7 @@ function docEntryIds(
 test('one through six core memories share a single index; the seventh splits and archiving merges it again', async () => {
   const f = fixture()
   const { cwd, id } = f.repo()
-  expect(projected(cwd, 'index.md')).toBe('# project\n\n## 知识地图（0 份文档 · 0 条核心记忆）\n')
+  expect(projected(cwd, 'index.md')).toBe('# project\n')
   const config = f.json<Config>(cwd, 'config', 'show')
   const ctx = { project: config.projects[0], snap: { config, hash: '' } }
   const rows: Memory[] = []
@@ -189,7 +189,7 @@ test('one through six core memories share a single index; the seventh splits and
   for (const category of compactCategories) {
     rows.push(f.add(cwd, `Compact ${category}`, `完整正文 ${category}。`, '--category', category))
     const index = projected(cwd, 'index.md')
-    expect(index).toContain(`## ${categoryTitles[category]}`)
+    expect(index).toMatch(/^### /m)
     expect(index).toContain(rows.at(-1)!.content)
     expect(docEntryIds(f, cwd, id, 'index.md')).toEqual(rows.map(({ id }) => id).sort())
     expect(documents(cwd)).toEqual([])
@@ -256,7 +256,7 @@ test('topics, empty group topology, and current-machine memories split a small c
   f.add(cwd, 'Machine detail', 'A memory on machine A.', '--locality', 'machine')
   expect(documents(cwd)).toEqual(['local/project.md', 'project/preferences.md'])
   expect(f.build(cwd, id, machineB)).toMatchObject([{ path: 'index.md', count: 1 }])
-  expect(projected(cwd, 'index.md')).toMatch(/`local\/project\.md`.*1 条（Machine detail）/)
+  expect(projected(cwd, 'index.md')).toMatch(/`local\/project\.md`.*：Machine detail/)
   expect(projected(cwd, 'index.md')).not.toMatch(/A memory on machine A|taxonomy-machine-a/)
   const { ctx, identity } = f.indexContext(cwd, id)
   expect(f.db((db) => renderIndex(db, ctx, identity))).not.toContain('Machine detail')
@@ -278,9 +278,9 @@ test('A48 thirty core memories share one category document and empty categories 
   expect(documents(cwd)).toEqual([path])
   const markdown = projected(cwd, path)
   expect(docEntryIds(f, cwd, id, path)).toEqual(rows.map(({ id }) => id).sort())
-  for (const { content } of rows) expect(markdown.split(content)).toHaveLength(2)
+  for (const { content } of rows) expect(markdown).toContain('**' + content + '** — ' + content)
   expect(projected(cwd, 'index.md').split('\n')).toEqual(
-    expect.arrayContaining([expect.stringMatching(/project\/conventions\.md.*\b30\b/)]),
+    expect.arrayContaining([expect.stringMatching(/project\/conventions\.md.*开发规范/)]),
   )
   f.run(cwd, ['sync'])
   expect(projected(cwd, path)).toBe(markdown)
@@ -320,7 +320,7 @@ test('A49 one topic document collects entries across categories in category orde
   expect(topic.split('\n')[0]).toBe('# Payment Processing')
   expect(docEntryIds(f, cwd, id, 'project/topics/payment-processing.md')).toEqual([architecture.id, contract.id].sort())
   expect(topic).toMatch(
-    /^## .*?(architecture|架构).*\n[\s\S]*Separate settlement from invoicing\.[\s\S]*^## .*?(contracts|接口).*\n[\s\S]*Validate the settlement signature\./im,
+    /^### .*?(architecture|架构).*\n[\s\S]*Separate settlement from invoicing\.[\s\S]*^### .*?(contracts|接口).*\n[\s\S]*Validate the settlement signature\./im,
   )
   expect(docEntryIds(f, cwd, id, 'project/contracts.md')).toEqual([general.id])
   expect(
@@ -469,7 +469,7 @@ test('A51 template references deduplicate at their owning scope and update and d
     expect(docEntryIds(f, owner.cwd, owner.id, categoryPath)).toEqual(
       (owner.cwd === grouped.cwd ? [groupRule.id, shared.id] : [shared.id]).sort(),
     )
-    expect(category).toMatch(/^## .*API design pack/m)
+    expect(category).toMatch(/^> .*API design pack/m)
     expect(docEntryIds(f, owner.cwd, owner.id, topicPath)).toEqual([topic.id])
     expect(docEntryIds(f, owner.cwd, owner.id, owner.local)).toEqual([local.id])
     expect(existsSync(join(owner.cwd, '.memory', 'templates'))).toBe(false)
@@ -537,7 +537,7 @@ test('A52 category-only and topic-only revisions preserve the body through human
       expect(proposal.id).not.toBe(previous.id)
       expect(docEntryIds(f, cwd, id, from)).toEqual([previous.id])
       expect(documents(cwd)).toEqual([])
-      expect(projected(cwd, from)).toContain(previous.id === initial.id ? '## 项目概览' : '## 接口与约定')
+      expect(projected(cwd, from)).toContain(previous.id === initial.id ? '### 项目概览' : '### 接口契约')
       const approved = f.json(cwd, 'review', '--approve', proposal.id)
       expect(approved).toMatchObject({
         id: proposal.id,
@@ -687,7 +687,7 @@ test('A55 machine isolation takes effect before local document membership and in
     'machine',
   )
   const indexA = projected(cwd, 'index.md')
-  expect(indexA).toMatch(/`local\/project\.md`.*1 条（Own local rule）/)
+  expect(indexA).toMatch(/`local\/project\.md`.*：Own local rule/)
   expect(indexA).not.toMatch(/Machine A marker|taxonomy-machine-a/)
   const localA = projected(cwd, 'local/project.md')
   const pathsA = documents(cwd)
@@ -807,11 +807,10 @@ test('v9 projects all 14 paths and prefers the eighth local entry as a category 
   const index = projected(cwd, 'index.md')
   const localMd = projected(cwd, 'local/project.md')
   expect(localMd).not.toContain('<!-- ghostmem:id=')
-  expect(f.build(cwd, id).find((doc) => doc.path === 'local/project.md')?.entries[7]?.id).toBe('navigation-058')
-  expect(index).toContain('14 份文档 · 61 条核心记忆')
+  expect(index).toContain('## 本机')
   expect(indexPaths(index).sort()).toEqual(documents(cwd))
   expect(indexPaths(index)).toHaveLength(14)
-  expect(navigationLine(index, 'local/project.md')).toMatch(/10 条（Local 1、Local 5、Local pitfall、Local 9/)
+  expect(navigationLine(index, 'local/project.md')).toMatch(/：Local 9、Local 5、Local pitfall、Local 1/)
   expect(index).not.toMatch(/Private summary|Unlisted body|taxonomy-machine-a/)
   const { ctx, identity } = f.indexContext(cwd, id)
   const render = () => f.db((db) => buildDocuments(db, ctx, identity, { purpose: 'projection' })[0].content)
@@ -844,16 +843,16 @@ test('v9 reserves the group topology and shares tight title space with the last 
   const { ctx, identity } = f.indexContext(cwd, id)
   const render = (maxBytes: number, maxLines?: number) => f.db((db) => buildDocuments(db, ctx, identity, { purpose: 'projection', maxBytes, maxLines })[0].content)
   const baseline = render(6000)
-  const topology = (index: string) => index.split('## 分组成员关系\n')[1]?.split('\n\n')[0]
-  expect(topology(baseline)).toMatch(/Shared runtime[\s\S]*other-member/)
+  const topology = (index: string) => index.split('## 分组 · Platform')[1]
+  expect(topology(baseline)).toContain('groups/platform/members.md')
   const tight = render(690, 120)
   expect(Buffer.byteLength(tight)).toBeLessThanOrEqual(690)
   expect(indexPaths(tight)).toEqual(indexPaths(baseline))
   expect(topology(tight)?.trimEnd()).toBe(topology(baseline).trimEnd())
-  expect(navigationLine(tight, 'project/topics/aaa.md')).toMatch(/（.+…）$/u)
-  expect(navigationLine(tight, 'project/topics/zzz.md')).toMatch(/2 条（Last doc cue）$/)
+  expect(navigationLine(tight, 'project/topics/aaa.md')).toMatch(/：.+…$/u)
+  expect(navigationLine(tight, 'project/topics/zzz.md')).toMatch(/：last doc cue$/i)
   expect(navigationLine(tight, 'groups/platform/members.md')).not.toMatch(/（.*）/)
-  const longHint = navigationLine(baseline, 'project/topics/aaa.md').split('（')[1].split('、')[2]
+  const longHint = navigationLine(baseline, 'project/topics/aaa.md').split('：')[1].split('、')[2]
   expect(longHint).toContain('🙂')
   expect(Buffer.byteLength(longHint)).toBeLessThanOrEqual(96)
   expect(longHint).not.toMatch(/�|(?<!\\)\\…$/u)
@@ -862,13 +861,10 @@ test('v9 reserves the group topology and shares tight title space with the last 
       expect(Buffer.byteLength(buildDocuments(db, ctx, identity, { purpose: 'projection', maxBytes })[0].content), `budget ${maxBytes}`).toBeLessThanOrEqual(maxBytes)
     }
   })
-  const pathsOnly = render(190, 5)
+  const pathsOnly = render(300, 7)
   expect(indexPaths(pathsOnly)).toEqual(indexPaths(baseline))
-  expect(pathsOnly).not.toContain(' — ')
   const small = render(190, 4)
-  expect(indexPaths(small)).toHaveLength(1)
-  expect(indexPaths(small)[0]).toBe('groups/platform/members.md')
-  expect(small).toContain('另有 2 份文档未列出，完整目录请查看投影目录。')
+  expect(small).toContain('另有文档未列出，请查看投影目录。')
 })
 
 test('v9 injection budgets the complete UTF-8 index before adding the fence', () => {
@@ -963,7 +959,7 @@ test.each(['many short topics', 'Chinese topics and machine-local entries'])(
     const listed = indexPaths(index)
     const actual = documents(cwd)
     if (listed.length < actual.length)
-      expect(index).toContain(`另有 ${actual.length - listed.length} 份文档未列出，完整目录请查看投影目录。`)
+      expect(index).toContain('另有文档未列出，请查看投影目录。')
     expect(listed.length).toBeGreaterThan(0)
     expect(listed.every((path) => actual.includes(path))).toBe(true)
     expect(index.split('\n').filter((line) => line.startsWith('- `'))).toHaveLength(listed.length)

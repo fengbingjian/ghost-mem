@@ -90,7 +90,7 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 ```text
 .memory/
-├── index.md                         # L0：紧凑列表、混合知识地图或纯地图
+├── index.md                         # L0：按作用域展示内联正文和文档入口
 ├── project/
 │   ├── preferences.md               # 七个分类各一份
 │   ├── overview.md | architecture.md | conventions.md | operations.md | contracts.md | pitfalls.md
@@ -111,15 +111,19 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 只写出非空文档；每个已附加分组都会生成 `members.md`。主题与引用目录使用小写 ASCII slug；非 ASCII、冲突或保留名称的主题回落为 `topic-<哈希>`，引用目录名为规范化项目名加哈希前缀。本机记忆不会混入便携文档。引用目录只包含来源项目自身生效的便携核心记忆（单向一跳），不包含其分组、模板、会话或传递引用。
 
-**路由规则。** 每条生效核心记忆同时具有一个作用域和本机/便携属性。项目自有记忆进入 `project/`，分组作用域记忆进入 `groups/<slug>/`；便携记忆无 `topic` 时写入 `<scope>/<category>.md`，有 `topic` 时写入 `<scope>/topics/<slug>.md`。本机记忆统一聚合到对应作用域的 `local/` 单文件，文件内按分类或专题分组。被引用的公共模板嵌入引用它的作用域文档（分组引用优先于项目引用；全局模板仅在开启 `scopes.allow_global_read` 时适用）。全局便携核心条目在同一分类或专题文档中追加于项目条目之后，当前机器的全局本机条目写入 `local/project.md`。引用条目带只读标记与来源项目信息。
+**路由规则。** 每条生效核心记忆同时具有一个作用域和本机/便携属性。项目自有记忆进入 `project/`，分组作用域记忆进入 `groups/<slug>/`；便携记忆无 `topic` 时写入 `<scope>/<category>.md`，有 `topic` 时写入 `<scope>/topics/<slug>.md`。本机记忆统一聚合到对应作用域的 `local/` 单文件，文件内按分类或专题分组。被引用的公共模板嵌入引用它的作用域文档（分组引用优先于项目引用；全局模板仅在开启 `scopes.allow_global_read` 时适用）。全局便携核心条目在同一分类或专题文档中排在项目条目之前，当前机器的全局本机条目写入 `local/project.md`。引用条目带只读标记与来源项目信息。
 
 **索引模式。** 投影会为 `index.md` 选择三种布局之一：
 
-- **紧凑（compact）**：项目有 1–6 条可见核心记忆，且没有领域专题、分组、引用和当前机器本机记忆时，所有条目直接渲染进 `index.md`，不生成伴随文档。结果须同时满足配置的索引预算与 120 行 / 4000 字节上限，否则退化为知识地图。空项目生成空知识地图。
-- **混合（hybrid）**：`index.md` 为知识地图，并内联若干短文档全文。候选文档须非本机记忆、非 `members.md`、条目数不超过 `inline_doc_max_entries`（默认 3），且渲染后不超过 `inline_doc_max_bytes`（默认 3072 B）。候选按当前项目 → 分组 → 引用分批处理；批内短文档优先、`project/preferences.md` 最前，多个引用来源轮流分配。选中文档整篇内联到 `index.md` 末尾的来源标题下，其条目只保留唯一规范路径 `index.md`（搜索、预览与草稿目标路径均一致）；未内联文档仍列入地图导航。
-- **分离（split）**：没有文档可内联或选择性内联被关闭（`inline_doc_max_entries: 0` 或 `inline_doc_max_bytes: 0`）时，`index.md` 仅作为外置文档的地图与导航入口。
+- **紧凑（compact）**：项目有 1–6 条可见核心记忆，且没有专题、分组、引用或本机条目时，可在配置预算及 120 行、4000 字节以内将全部记忆写入 `index.md`。没有记忆和其他作用域时只显示项目名。
+- **混合（hybrid）**：整份便携文档的条目数和渲染字节数须分别满足 `inline_doc_max_entries`（默认 3）和 `inline_doc_max_bytes`（默认 3072 B）。依次选择当前项目及全局默认、分组和单向引用，引用来源轮流分配。各作用域内严格按偏好、规范、操作、踩坑、概览、架构、契约、专题的顺序选择。同类文档先按体积从小到大排序，体积相同时按路径排序。
+- **拆分（split）**：没有文档符合条件或任一选择性内联上限为 0 时，全部条目独立存放。本机文档和 `members.md` 始终独立存放。
 
-地图内容按以下顺序生成：文档导航列表（``- `路径` — 标题 · 条数``，含按剩余宽度分配的标题提示与省略提示）、已附加分组的 `## 分组成员关系`、`## 核心摘要`（最多 3 条未内联的便携非模板条目，按当前项目 → 获准全局 → 分组顺序并优先工作偏好）、`## 引用项目（单向只读）`（引用来源统计与轮流列出的引用文档），混合模式下最后追加 `## <来源> · 已内联全文`。所有行数与字节数均受 `projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）约束；工作区导入沿用目标机器的策略。Hook 注入不读取磁盘索引：`ghostmem inject` 实时渲染独立轻量视图，含安全包装最多 120 行 / 5700 B，包含项目名、指向 `.memory/index.md` 的提示、最多 3 条便携核心摘要、引用项目计数、各分组/项目分类计数与文档标题提示；`mcp-only` 模式改为输出 MCP 提示。
+索引依次展示全局、当前项目、分组、单向只读引用和本机。全局为默认，项目特例优先。一级标题是项目名，二级标题是作用域，三级标题用于分类、专题、引用来源和更多文档。短条目使用加粗标题和列表，长条目在加粗标题下保留原文。混合文档内联时按作用域展示，独立存放时只在全局列出一次路径，文件内先列全局再列当前项目。
+
+搜索、预览和草稿预测共用同一份规划。内联条目的路径为 `index.md`。独立文档显示路径、可读名称及标题关键词。`projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）限制索引大小。预算紧张时先缩减关键词，省略路径时明确提示。工作区导入沿用目标机器的策略。
+
+`ghostmem inject` 只查询便携条目，直接引用也遵循此规则。实时提示包含作用域、标题关键词和索引入口，`mcp-only` 项目显示 MCP 提示。含安全包装最多 120 行和 5700 B。
 
 遇到 Git 已跟踪路径、用户已有的未托管文件（包括未跟踪 `.ignore`）、符号链接或同仓库其他 worktree 冲突时，GhostMem 不会覆盖或隐藏用户文件，而是自动降级到更安全模式或中止发布并给出提示（可查看 `stderr` 与 `ghostmem status`）。请勿直接手工修改投影生成的 Markdown 文件；被修改的文件会被安全保留，移走后执行 `ghostmem sync` 即可恢复同步。
 
@@ -137,7 +141,7 @@ ghostmem unlink /path/to/another-worktree
 
 Project 与 Group 均采用不可变 UUIDv7 身份标识。对曾解绑的目录使用 `--project NAME_OR_ID` 重新链接即可无缝保留历史记忆与会话归属。支持 `group rename OLD NEW`、`group list` 与 `group delete NAME`；删除后重新创建同名 Group 会分配全新的 UUID，绝不会错误继承旧 Group 的历史记忆。嵌套 Git 仓库需单独授权。工作树可以通过自动接入或 `ghostmem link` 绑定到原项目并生成独立投影。
 
-每个分组的 `.memory/groups/<slug>/members.md` 位于知识地图和文件预览的分组入口，展示协作关系、成员职责、可用的规范化仓库地址及本机绑定目录。项目视图将「当前项目」置顶。MCP-only 项目可通过 `memory_context` 查看相同的拓扑，范围限于授权项目所属分组。便携导出不包含绑定目录。
+每个分组的 `.memory/groups/<slug>/members.md` 位于索引和文件预览的分组入口，展示协作关系、成员职责、可用的规范化仓库地址及本机绑定目录。项目视图将「当前项目」置顶。MCP-only 项目可通过 `memory_context` 查看相同的拓扑，范围限于授权项目所属分组。便携导出不包含绑定目录。
 
 可使用 `group edit --description`、`link --description` 或工作区的分组和项目详情维护说明。传入空说明可清除已有内容。
 
@@ -187,7 +191,7 @@ ghostmem template detach frontend --project payments
 
 运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
 
-1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，并按项目、获准读取的全局、所属分组顺序内嵌最多 6 条便携核心工作偏好。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 优先把 `.memory/` 当本地文件阅读（从 `.memory/index.md` 开始），情景记忆、历史对话、未投影内容及所有新增与修订通过 GhostMem MCP 处理，严禁直接新增、修改、移动或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
+1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 优先把 `.memory/` 当本地文件阅读（从 `.memory/index.md` 开始），情景记忆、历史对话、未投影内容及所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
 CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 10 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
@@ -301,7 +305,7 @@ ghostmem add --cwd /path/to/repo --title '外接盘路径' \
   --tier core --locality machine
 ```
 
-使用 `--locality machine` 创建本机记忆。本机核心记忆只在所属机器上聚合到 `.memory/local/project.md` 和 `.memory/local/groups/<slug>.md`。便携核心记忆按项目或分组归入七个分类（`overview`、`architecture`、`conventions`、`operations`、`contracts`、`pitfalls`、`preferences`），设置 `--topic` 时归入对应范围的 `topics/`。`preferences`（工作偏好）涵盖工作流、回复风格、Git 提交和协作习惯。开启 `scopes.allow_global_read` 时，便携全局核心记忆嵌入项目对应分类或领域专题文件，位于项目条目之后。同一机器的全局本机记忆汇入 `.memory/local/project.md`，分组预览仍保持分组范围。`ghostmem search` 支持按 `--category` 和 `--topic` 筛选，`.memory/index.md` 优先摘要便携偏好。
+使用 `--locality machine` 创建本机记忆。本机核心记忆只在所属机器上聚合到 `.memory/local/project.md` 和 `.memory/local/groups/<slug>.md`。便携核心记忆按项目或分组归入七个分类（`overview`、`architecture`、`conventions`、`operations`、`contracts`、`pitfalls`、`preferences`），设置 `--topic` 时归入对应范围的 `topics/`。`preferences`（工作偏好）涵盖工作流、回复风格、Git 提交和协作习惯。开启 `scopes.allow_global_read` 时，便携全局核心记忆嵌入项目对应分类或领域专题文件，位于项目条目之前。同一机器的全局本机记忆汇入 `.memory/local/project.md`，分组预览仍保持分组范围。`ghostmem search` 支持按 `--category` 和 `--topic` 筛选，`.memory/index.md` 优先展示偏好和规范。
 
 核心记忆的分类 ID 必须精确匹配，区分大小写，首尾不能有空格。新增时省略 `category` 默认使用 `conventions`，更新时省略则沿用原分类。项目级 `episodic` 记忆可使用 `debug` 等自定义分类。将其移至非项目作用域时会升级为核心记忆，必须显式指定核心分类。自动生成的 `session_summary` 禁止通过移动升级。
 

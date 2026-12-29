@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Project indexes now show global defaults, project exceptions, groups, direct read-only links and local files in order. Short documents appear inline by priority and external paths include title keywords. Sync refreshes managed indexes even when memory revisions stay the same.
+- Hook injection queries only portable memories across all sources. Global and project guides and MCP initialization share six instructions in English and Chinese. Project guides add only project and group names.
+
 - Manual project maintenance now checks potentially outdated or conflicting facts against a single authorized repository on demand. Disable lookup per run with `inspectRepository: false`. Scheduled maintenance stays snapshot-only. Proposals mask host paths and credentials, and review blocks redacted fields.
 
 Initial release of GhostMem `0.1.0`.

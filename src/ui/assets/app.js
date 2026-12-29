@@ -1790,11 +1790,12 @@ function buildPreviewTree(files, rootName) {
 }
 function readDocument(file, dirs, openMemory) {
   if (!file.entries.length) return renderMarkdown(file.content)
-  if (file.isIndex) {
+  if (file.isIndex || file.entries.some((entry) => entry.global)) {
     const entries = h('details', { class: 'inline-entries' },
-      h('summary', { text: `查看内联记忆详情（${file.count} 条）` }),
+      h('summary', { text: `查看记忆详情（${file.count} 条）` }),
       file.entries.map((entry) => h('div', { class: 'document-entry-head' },
         button(entry.title || '未命名记忆', () => openMemory(entry), 'document-entry-link', 'memory'),
+        entry.global && badge('全局'),
         entry.read_only && badge(`${entry.linked_from_project_name} · 单向只读`))))
     return h('div', { class: 'document-reading' }, entries, renderMarkdown(file.content))
   }
@@ -1804,9 +1805,9 @@ function readDocument(file, dirs, openMemory) {
   if (!file.read_only && (file.count >= 30 || new TextEncoder().encode(file.content).length >= 20 * 1024)) {
     body.append(h('p', { class: 'field-help', text: '若多条记忆围绕同一长期业务、功能或子系统，可用领域专题聚合。' }))
   }
-  for (const { id, title } of dirs.categories) {
-    const entries = byCategory.get(id)
-    if (!entries) continue
+  const categoryTitles = new Map(dirs.categories.map(({ id, title }) => [id, title]))
+  for (const [id, entries] of byCategory) {
+    const title = categoryTitles.get(id) ?? id
     const heading = file.title === title ? null : h('h3', { text: title })
     body.append(h('section', { class: 'document-category' }, heading, entries.map((entry) =>
       h('article', { class: 'document-entry' },
@@ -2324,7 +2325,7 @@ async function agentsPage(route) {
       status: `当前生效 · 已写入 ${num.format(agentsWithInstructions)} 个 Agent`,
       change: '将备份并移除已链接项目中的 GhostMem 指令区块，为已接入的 Agent 写入系统级全局指令。' },
     { mode: 'project', symbol: 'file',
-      description: '在已链接项目的 AGENTS.md 中自动维护记忆导航和核心工作偏好。',
+      description: '在已链接项目的 AGENTS.md 中自动维护六条记忆指引、项目和所属分组。',
       status: `当前生效 · 已同步 ${enabledProjects}/${eligibleProjects.length} 个项目`,
       change: '将备份并移除系统级 GhostMem 指令区块，在已链接且启用投影的项目中写入 AGENTS.md 受管区块。' },
   ]

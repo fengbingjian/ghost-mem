@@ -4,7 +4,7 @@ import type { DB } from '../db.js'
 import { hash, now, uuid } from '../util.js'
 import { redact } from '../security/redact.js'
 import { machineSnapshot, type MachineSnapshot } from '../machine.js'
-import { categoryIds, categoryTitles, documentPath, coreCategory, normalizeTopic, projectLinkSlugs, topicFileSlugs, type Category } from '../taxonomy.js'
+import { documentPath, coreCategory, normalizeTopic, projectLinkSlugs, topicFileSlugs, type Category } from '../taxonomy.js'
 
 type Group = ConfigSnapshot['config']['groups'][number]
 type DocumentContext = Context | { snap: ConfigSnapshot; group: Group }
@@ -108,9 +108,14 @@ interface DocumentGroup {
 }
 
 const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0
-const categoryOrder = (category: Category) => categoryIds.indexOf(category)
-const sourceOrder = (entry: RoutedEntry) => entry.global ? 1 : entry.templateId ? 2 : 0
-const entryOrder = (a: RoutedEntry, b: RoutedEntry) => sourceOrder(a) - sourceOrder(b)
+const labels = {
+  preferences: '工作偏好', conventions: '开发规范', operations: '操作与工具', pitfalls: '踩坑与排查',
+  overview: '项目概览', architecture: '架构决策', contracts: '接口契约',
+} satisfies Record<Category, string>
+const order = Object.keys(labels) as Category[]
+const categoryOrder = (category: Category) => order.indexOf(category)
+const isGlobal = (entry: RoutedEntry) => entry.global || entry.globalTemplate
+const entryOrder = (a: RoutedEntry, b: RoutedEntry) => Number(isGlobal(b)) - Number(isGlobal(a))
   || categoryOrder(a.category) - categoryOrder(b.category)
   || compare(a.topic ?? '', b.topic ?? '')
   || compare(a.templateName ?? '', b.templateName ?? '')
@@ -163,7 +168,7 @@ function destinations(ctx: DocumentContext, links: LinkedSource[]): Destination[
   ]
 }
 
-function routedEntries(db: DB, ctx: DocumentContext, targets: Destination[], machineId: string, includeContent: boolean, change?: ProjectionChange) {
+function routedEntries(db: DB, ctx: DocumentContext, targets: Destination[], machineId: string | null, includeContent: boolean, change?: ProjectionChange) {
   const templates = new Map(ctx.snap.config.templates.map(({ id, name }) => [id, name]))
   const templateIds = [...new Set(targets.flatMap((target) => [...target.templateIds]))].filter((id) => templates.has(id))
   const includeGlobal = targets.some(({ role }) => role === 'own') && ctx.snap.config.scopes.allow_global_read
@@ -173,13 +178,13 @@ function routedEntries(db: DB, ctx: DocumentContext, targets: Destination[], mac
   const body = includeContent ? 'content' : `'' AS content, length(CAST(content AS BLOB)) AS contentBytes,
     length(CAST(trim(content, ${whitespace}) AS BLOB)) AS trimmedBytes`
   const rows = db.prepare(`SELECT id, title, summary, ${body}, category, topic, scope_type, scope_id, locality, created_at
-    FROM memories m WHERE tier='core' AND status='active' AND (locality='portable' OR (locality='machine' AND machine_id=?))
+    FROM memories m WHERE tier='core' AND status='active' AND ${machineId === null ? "locality='portable'" : "(locality='portable' OR (locality='machine' AND machine_id=?))"}
     AND ((scope_type='project' AND scope_id=?)
       OR (${linkedCore} AND scope_id IN (SELECT value FROM json_each(?)))
       OR (scope_type='group' AND scope_id IN (SELECT value FROM json_each(?)))
       OR (scope_type='template' AND scope_id IN (SELECT value FROM json_each(?)))
       OR (scope_type='global' AND ?))`)
-    .all(machineId, targets.find(({ role }) => role === 'own')?.scopeId ?? null,
+    .all(...(machineId === null ? [] : [machineId]), targets.find(({ role }) => role === 'own')?.scopeId ?? null,
       JSON.stringify(targets.filter(({ role }) => role === 'linked').map(({ scopeId }) => scopeId)),
       JSON.stringify(targets.filter(({ role }) => role === 'group').map(({ scopeId }) => scopeId)),
       JSON.stringify(templateIds), Number(includeGlobal)) as unknown as CoreMemory[]
@@ -213,16 +218,16 @@ function routedEntries(db: DB, ctx: DocumentContext, targets: Destination[], mac
   })
 }
 
-function documentGroups(db: DB, ctx: DocumentContext, links: LinkedSource[], machineId: string, includeContent: boolean, change?: ProjectionChange): DocumentGroup[] {
+function documentGroups(db: DB, ctx: DocumentContext, links: LinkedSource[], machineId: string | null, includeContent: boolean, change?: ProjectionChange): DocumentGroup[] {
   const result: DocumentGroup[] = []
   const currentProjectId = 'project' in ctx ? ctx.project.id : undefined
   for (const { target, rows } of routedEntries(db, ctx, destinations(ctx, links), machineId, includeContent, change)) {
     const { group, groupSlug, linked } = target
-    if (group) {
+    if (group && machineId !== null) {
       result.push({
         path: `groups/${group.slug}/members.md`,
         title: `${group.name} · 分组成员与关系`,
-        entries: [], classify: false, local: false,
+        entries: [], classify: false, local: false, groupName: group.name,
         topology: { group, members: groupMembers(ctx.snap.config, group.id, currentProjectId), currentProjectId },
       })
     }
@@ -234,7 +239,7 @@ function documentGroups(db: DB, ctx: DocumentContext, links: LinkedSource[], mac
       const path = documentPath({ ...row, groupSlug, linkSlug: linked?.slug, slug: row.topic ? slugs.get(row.topic) : undefined })
       let doc = docs.get(path)
       if (!doc) {
-        const title = local ? `${target.name} · 本机记忆` : row.topic ?? categoryTitles[row.category]
+        const title = local ? `${target.name} · 本机记忆` : row.topic ?? labels[row.category]
         doc = { path, title, entries: [], classify: local || !!row.topic, local, linked, groupName: group?.name }
         docs.set(path, doc)
       }
@@ -296,51 +301,49 @@ export function markdownLabel(value: string): string {
     .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '\\_')
 }
 
-function markdownEntry({ title, content }: Entry, level: number): string {
-  const prefix = '#'.repeat(level)
-  const heading = markdownLabel(title.trim())
-  const body = content.trim()
-  const short = [...body].length <= 240 && !/[\r\n]/.test(body)
-    && !/^(?:[>#]|`{3}|~{3}|[-+*]\s|\d+[.)]\s)|^ {4}/m.test(content)
-  const same = body === title.trim()
-  if (short) return same ? `- ${heading}` : `- **${heading}** — ${body}`
-  if (same && !/[\r\n]/.test(body)) return `${prefix} ${heading}`
-  return `${prefix} ${heading}\n\n${content.trimEnd()}`
+function shortEntry({ content }: Entry) {
+  return [...content].length <= 240 && !/[\r\n]/.test(content)
+    && !/^(?: {0,3}(?:[>#]|`{3}|~{3}|[-+*]\s|\d+[.)]\s)| {4}|\t)/.test(content)
 }
 
-function markdownDocument({ title, classify, local, entries, linked }: DocumentGroup, level = 1): string {
-  const headingPrefix = '#'.repeat(level)
-  const blocks = [`${headingPrefix} ${markdownLabel(title)}`]
-  if (linked) blocks.push(`> 来自项目 ${markdownLabel(linked.name)} · 单向只读引用（内容变更请在来源项目中进行）`)
+function entryBlocks(entries: RoutedEntry[], classify = false, local = false) {
+  const blocks: string[] = []
   let classification = ''
   let templateId: string | undefined
-  let previousWasBullet = false
   for (const entry of entries) {
-    const globalPreference = entry.global && !local && entry.category === 'preferences' && !entry.topic
-    const classificationKey = entry.global && !local
-      ? (globalPreference ? 'global-preferences' : 'global') : `${entry.global}/${entry.category}/${local ? entry.topic ?? '' : ''}`
-    if ((classify || entry.global) && classificationKey !== classification) {
-      classification = classificationKey
+    const key = `${entry.category}/${local ? entry.topic ?? '' : ''}`
+    if (classify && key !== classification) {
+      classification = key
       templateId = undefined
-      previousWasBullet = false
-      const subtitle = local && entry.topic ? ` · ${markdownLabel(entry.topic)}` : ''
-      const heading = entry.global
-        ? local ? `全局本机记忆 · ${categoryTitles[entry.category]}`
-          : globalPreference ? '全局偏好' : '全局记忆'
-        : categoryTitles[entry.category]
-      blocks.push(`${headingPrefix}# ${heading}${subtitle}`)
+      const topic = local && entry.topic ? ` · ${markdownLabel(entry.topic)}` : ''
+      blocks.push(`### ${labels[entry.category]}${topic}`)
     }
     if (entry.templateId !== templateId) {
       templateId = entry.templateId
-      previousWasBullet = false
-      if (entry.templateName)
-        blocks.push(`${headingPrefix}# 来自${entry.globalTemplate ? '全局' : ''}公共模板 · ${markdownLabel(entry.templateName)}`)
+      if (entry.templateName) blocks.push(`> 来自${entry.globalTemplate ? '全局' : ''}公共模板 · ${markdownLabel(entry.templateName)}`)
     }
-    const text = markdownEntry(entry, level + 2)
-    const bullet = text.startsWith('- ')
-    if (bullet && previousWasBullet) blocks[blocks.length - 1] += `\n${text}`
-    else blocks.push(text)
-    previousWasBullet = bullet
+    const title = `**${markdownLabel(entry.title.trim())}**`
+    if (!shortEntry(entry)) {
+      blocks.push(`${title}\n\n${entry.content}`)
+      continue
+    }
+    const bullet = `- ${title} — ${entry.content}`
+    if (blocks.at(-1)?.startsWith('- ')) blocks[blocks.length - 1] += `\n${bullet}`
+    else blocks.push(bullet)
+  }
+  return blocks
+}
+
+const globalNote = '全局为默认，项目特例优先。'
+function markdownDocument({ title, classify, local, entries, linked }: DocumentGroup): string {
+  const blocks = [`# ${markdownLabel(title)}`]
+  if (linked) blocks.push(`> 来自项目 ${markdownLabel(linked.name)} · 单向只读引用（内容变更请在来源项目中进行）`)
+  const defaults = entries.filter(isGlobal)
+  const own = entries.filter((entry) => !isGlobal(entry))
+  if (defaults.length) blocks.push('## 全局', globalNote, ...entryBlocks(defaults, classify, local))
+  if (own.length) {
+    if (defaults.length) blocks.push('## 当前项目')
+    blocks.push(...entryBlocks(own, classify, local))
   }
   return `${blocks.join('\n\n')}\n`
 }
@@ -351,8 +354,8 @@ function linkedMetadata(linked: LinkedSource | undefined) {
 }
 
 function presentedEntries(entries: RoutedEntry[], linked?: LinkedSource): Entry[] {
-  return entries.map(({ id, title, content, category, topic, templateName, global }) =>
-    ({ id, title, content, category, topic, templateName, ...(global ? { global } : {}), ...linkedMetadata(linked) }))
+  return entries.map(({ id, title, content, category, topic, templateName, global, globalTemplate }) =>
+    ({ id, title, content, category, topic, templateName, ...(global || globalTemplate ? { global: true } : {}), ...linkedMetadata(linked) }))
 }
 
 function loadContents(db: DB, entries: RoutedEntry[], draft?: CoreMemory) {
@@ -412,8 +415,6 @@ function markdownMembers({ group, members, currentProjectId }: NonNullable<Docum
   return `${blocks.join('\n\n')}\n`
 }
 
-type Fits = (lines: string[]) => boolean
-
 const markdownBytes = (lines: string[]) => lines.reduce((total, line) => total + Buffer.byteLength(line) + 1, 0)
 const indexLimit = (value: number | undefined, fallback: number) =>
   value !== undefined && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback
@@ -434,78 +435,6 @@ function boundedLabel(value: string, maxBytes: number): string {
 interface NavigationRow {
   line: string
   document?: DocumentGroup
-}
-
-const omittedDocuments = (count: number) => `另有 ${count} 份文档未列出，完整目录请查看投影目录。`
-
-function navigationRows(docs: DocumentGroup[], fits: Fits, paths = docs.map((doc) => `- ${markdownCode(doc.path)}`)): NavigationRow[] {
-  for (const shorten of [false, true]) {
-    const rows = docs.map((document, index) => {
-      const title = shorten ? boundedLabel(briefText(document.title, 24), 72) : markdownLabel(document.title)
-      const count = document.topology ? `${document.topology.members.length} 个项目` : `${document.entries.length} 条`
-      return { line: `${paths[index]} — ${title} · ${count}`, document }
-    })
-    if (fits(rows.map(({ line }) => line))) return rows
-  }
-  if (fits(paths)) return paths.map((line) => ({ line }))
-
-  const listed: string[] = []
-  for (const path of paths) {
-    if (!fits([...listed, path, omittedDocuments(paths.length - listed.length - 1)])) break
-    listed.push(path)
-  }
-  const omitted = omittedDocuments(paths.length - listed.length)
-  if (fits([...listed, omitted])) listed.push(omitted)
-  return listed.map((line) => ({ line }))
-}
-
-function relationLines(directories: DocumentGroup[], fits: Fits): string[] {
-  const lines: string[] = []
-  for (const { topology } of directories) {
-    if (!topology) continue
-    const groupDesc = briefText(topology.group.description, 90)
-    const groupLine = groupDesc
-      ? `- **${markdownLabel(topology.group.name)}**：${markdownLabel(groupDesc)}`
-      : `- **${markdownLabel(topology.group.name)}**（${topology.members.length} 个项目）`
-    const heading = lines.length ? [groupLine] : ['', '## 分组成员关系', groupLine]
-    if (!fits([...lines, ...heading])) break
-    lines.push(...heading)
-    for (const member of topology.members) {
-      const current = member.id === topology.currentProjectId ? '（当前项目）' : ''
-      const paths = member.bindings.map(({ path }) => path).sort()
-      const location = paths.length
-        ? markdownCode(paths[0])
-        : member.repo_identity ? markdownCode(member.repo_identity) : '未绑定本地目录'
-      const role = briefText(member.description, 60)
-      const line = `  - **${markdownLabel(member.name)}**${current} — ${location}${role ? ` · ${markdownLabel(role)}` : ''}`
-      if (!fits([...lines, line])) break
-      lines.push(line)
-    }
-  }
-  return lines
-}
-
-function summaryLines(docs: DocumentGroup[], fits: Fits): string[] {
-  const byScope = Array.from({ length: 3 }, () => ({ preferences: [] as RoutedEntry[], other: [] as RoutedEntry[] }))
-  for (const doc of docs) {
-    const represented = new Set<number>()
-    for (const entry of doc.entries) {
-      if (entry.locality !== 'portable' || entry.templateId) continue
-      const scope = doc.path.startsWith('groups/') ? 2 : entry.global ? 1 : 0
-      if (entry.category === 'preferences') byScope[scope].preferences.push(entry)
-      else if (!represented.has(scope)) {
-        byScope[scope].other.push(entry)
-        represented.add(scope)
-      }
-    }
-  }
-  const lines: string[] = []
-  for (const entry of byScope.flatMap(({ preferences, other }) => [...preferences, ...other]).slice(0, 3)) {
-    const summary = `- ${markdownLabel([...(entry.summary.trim() || entry.title.trim())].slice(0, 120).join(''))}`
-    const next = lines.length ? [summary] : ['', '## 核心摘要', summary]
-    if (fits([...lines, ...next])) lines.push(...next)
-  }
-  return lines
 }
 
 // Check the whole redacted title so truncation cannot hide a path or redaction marker.
@@ -541,7 +470,7 @@ function addTitleHints(rows: NavigationRow[], remainingBytes: number, purpose: D
   type Hint = (typeof pending)[number]
   const format = (hint: Hint, label: string) => {
     const omitted = hint.shown.length + 1 < hint.candidates.length && !label.endsWith('…') ? '…' : ''
-    return `${hint.base}（${[...hint.shown, label].join('、')}${omitted}）`
+    return `${hint.base}：${[...hint.shown, label].join('、')}${omitted}`
   }
   const cost = (hint: Hint, line: string) => Buffer.byteLength(line) - Buffer.byteLength(hint.row.line)
   const add = (hint: Hint, label: string, line: string) => {
@@ -598,223 +527,117 @@ function addTitleHints(rows: NavigationRow[], remainingBytes: number, purpose: D
   return remainingBytes
 }
 
-function linkedNavigation(links: LinkedSource[], docs: DocumentGroup[], mcpOnly: boolean, fits: Fits, minimalOnly = false): string[] {
-  if (!links.length) return []
-  const heading = ['', '## 引用项目（单向只读）']
-  if (!fits(heading)) return []
-  const entries = new Map<string, RoutedEntry[]>()
-  for (const doc of docs) {
-    if (!doc.linked) continue
-    const rows = entries.get(doc.linked.id) ?? []
-    rows.push(...doc.entries)
-    entries.set(doc.linked.id, rows)
-  }
-  const rows = links.map((source) => {
-    const memories = entries.get(source.id) ?? []
-    const local = memories.filter(({ locality }) => locality === 'machine').length
-    const topics = new Set(memories.flatMap(({ topic }) => topic ? [topic] : [])).size
-    const paths = mcpOnly ? [] : [
-      ...(memories.length > local ? [markdownCode(`links/${source.slug}/`)] : []),
-      ...(local ? [markdownCode(`local/links/${source.slug}.md`)] : []),
-    ]
-    const label = boundedLabel(source.name, 96)
-    const count = `- ${label} — ${memories.length} 条核心记忆 · ${topics} 个主题 · 本机 ${local} 条`
-    const description = boundedLabel(briefText(source.description, 80), 180)
-    const path = paths.length ? ` · ${paths.join(' · ')}` : ''
-    return { full: count + path + (description ? ` · ${description}` : ''), compact: count + path,
-      minimal: `- ${label} — ${memories.length} 条${path}` }
-  })
-  for (const key of ['full', 'compact', 'minimal'] as const) {
-    if (minimalOnly && key !== 'minimal') continue
-    const lines = [...heading, ...rows.map((row) => row[key])]
-    if (fits(lines)) return lines
-  }
-  const lines = [...heading]
-  const omitted = (count: number) => `另有 ${count} 个引用项目未列出。`
-  for (const [index, { minimal }] of rows.entries()) {
-    if (!fits([...lines, minimal, omitted(rows.length - index - 1)])) break
-    lines.push(minimal)
-  }
-  const remaining = rows.length - (lines.length - heading.length)
-  if (remaining && fits([...lines, omitted(remaining)])) lines.push(omitted(remaining))
-  return lines
+interface Scope {
+  heading: string
+  docs: DocumentGroup[]
+  entries: (doc: DocumentGroup) => RoutedEntry[]
 }
 
-function linkedExpanded(
-  links: LinkedSource[],
-  docs: DocumentGroup[],
-  mcpOnly: boolean,
-  maxLines: number,
-  maxBytes: number,
-  purpose: DocumentOptions['purpose'],
-  all: DocumentGroup[],
-): string[] {
-  const fits: Fits = (lines) => lines.length <= maxLines && markdownBytes(lines) <= maxBytes
-  const fallback = linkedNavigation(links, all, true, fits)
-  if (!links.length || mcpOnly || !fallback.length) return fallback
-  const heading = ['', '## 引用项目（单向只读）']
-  const bySource = new Map<string, DocumentGroup[]>()
-  for (const doc of docs) {
-    if (!doc.linked) continue
-    const list = bySource.get(doc.linked.id) ?? []
-    list.push(doc)
-    bySource.set(doc.linked.id, list)
+function scopes(docs: DocumentGroup[], links: LinkedSource[]): Scope[] {
+  const all = (doc: DocumentGroup) => doc.entries
+  const own = docs.filter((doc) => !doc.local && !doc.linked && !doc.groupName)
+  const result: Scope[] = [
+    { heading: '## 全局', docs: own.filter((doc) => doc.entries.some(isGlobal)), entries: (doc) => doc.entries.filter(isGlobal) },
+    { heading: '## 当前项目', docs: own.filter((doc) => doc.entries.some((entry) => !isGlobal(entry))),
+      entries: (doc) => doc.entries.filter((entry) => !isGlobal(entry)) },
+  ]
+  for (const [group, members] of grouped(docs.filter((doc) => !doc.local && doc.groupName), (doc) => doc.path.split('/')[1])) {
+    const name = members[0].groupName ?? group
+    result.push({ heading: `## 分组 · ${markdownLabel(name)}`, docs: members, entries: all })
   }
-  const sections = links.map((source) => {
-    const sourceDocs = bySource.get(source.id) ?? []
-    const memories = all.filter((doc) => doc.linked?.id === source.id).flatMap((doc) => doc.entries)
-    const local = memories.filter(({ locality }) => locality === 'machine').length
-    const topics = new Set(memories.flatMap(({ topic }) => topic ? [topic] : [])).size
-    const label = boundedLabel(source.name, 96)
-    const description = boundedLabel(briefText(source.description, 80), 180)
-    const summary = `${sourceDocs.length} 份独立文档 · ${memories.length} 条核心记忆 · ${topics} 个主题 · 本机 ${local} 条`
-    const fullHeader = `### ${label} — ${summary}${description ? ` · ${description}` : ''}`
-    const compactHeader = `### ${label} — ${summary}`
-    const minimalHeader = `### ${label} — ${memories.length} 条`
-    return { source, docs: sourceDocs, fullHeader, compactHeader, minimalHeader, header: fullHeader, rows: [] as NavigationRow[], next: 0, omittedLine: '' }
-  })
-  // Choose the richest header level that fits all linked sources.
-  let headersFit = false
-  for (const key of ['fullHeader', 'compactHeader', 'minimalHeader'] as const) {
-    const candidate = [...heading, ...sections.map((section) => section[key])]
-    if (fits(candidate)) {
-      for (const section of sections) section.header = section[key]
-      headersFit = true
-      break
-    }
+  for (const link of links) {
+    result.push({ heading: `### ${markdownLabel(link.name)}`, docs: docs.filter((doc) => !doc.local && doc.linked?.id === link.id), entries: all })
   }
-  if (!headersFit) return fallback
-
-  let remainingLines = maxLines - heading.length - sections.length
-  let remainingBytes = maxBytes - markdownBytes([...heading, ...sections.map((section) => section.header)])
-  const docLine = (doc: DocumentGroup, shorten: boolean) => {
-    const title = shorten ? boundedLabel(briefText(doc.title, 24), 72) : markdownLabel(doc.title)
-    return `- ${markdownCode(doc.path)} — ${title} · ${doc.entries.length} 条`
-  }
-  const omittedLinked = (count: number) => `- 另有 ${count} 份引用文档未列出，详见对应链接目录。`
-
-  // Fair round-robin allocation of linked sub-document lines across all linked sources.
-  let active = sections.filter((section) => section.next < section.docs.length)
-  while (active.length && remainingLines > 0 && remainingBytes > 0) {
-    let added = false
-    for (const section of active) {
-      if (section.next >= section.docs.length) continue
-      const doc = section.docs[section.next]
-      const leftAfter = section.docs.length - section.next - 1
-      const reserveNotice = leftAfter > 0 ? omittedLinked(leftAfter) : ''
-      const noticeLines = reserveNotice ? 1 : 0
-      const noticeBytes = reserveNotice ? markdownBytes([reserveNotice]) : 0
-      const fullLine = docLine(doc, false)
-      const shortLine = docLine(doc, true)
-      const pathOnly = `- ${markdownCode(doc.path)}`
-      const chosen = [fullLine, shortLine, pathOnly].find((line) =>
-        1 + noticeLines <= remainingLines && markdownBytes([line]) + noticeBytes <= remainingBytes)
-      if (!chosen) continue
-      section.rows.push({ line: chosen, document: doc })
-      section.next++
-      remainingLines -= 1
-      remainingBytes -= markdownBytes([chosen])
-      added = true
-    }
-    if (!added) break
-    active = sections.filter((section) => section.next < section.docs.length)
-  }
-
-  // Append explicit omission notice for any linked source whose documents could not all be listed.
-  for (const section of sections) {
-    const left = section.docs.length - section.next
-    if (!left) continue
-    const notice = omittedLinked(left)
-    const noticeBytes = markdownBytes([notice])
-    if (remainingLines >= 1 && remainingBytes >= noticeBytes) {
-      section.omittedLine = notice
-      remainingLines -= 1
-      remainingBytes -= noticeBytes
-    }
-  }
-
-  // Distribute remaining byte budget fairly as inline title hints across all listed linked docs.
-  const allDocRows = sections.flatMap((section) => section.rows)
-  if (allDocRows.length && remainingBytes > 0) {
-    addTitleHints(allDocRows, remainingBytes, purpose)
-  }
-
-  // If no sub-document lines fit at all, fall back to the compact directory-path summary.
-  if (!allDocRows.length && sections.some((section) => section.docs.length > 0)) return fallback
-
-  const result = [...heading]
-  for (const section of sections) {
-    result.push(section.header, ...section.rows.map(({ line }) => line))
-    if (section.omittedLine) result.push(section.omittedLine)
-  }
-  return fits(result) ? result : fallback
+  result.push({ heading: '## 本机', docs: docs.filter((doc) => doc.local), entries: all })
+  return result
 }
 
-interface IndexMap {
-  total: number
-  paths: Map<DocumentGroup, string>
-  primary: DocumentGroup[]
-  directories: DocumentGroup[]
-  links: string[]
+const linkedHeading = '## 引用项目（单向只读）'
+function documentLabel(doc: DocumentGroup) {
+  if (doc.local || doc.topology) return doc.title
+  const mixed = doc.entries.some(isGlobal) && doc.entries.some((entry) => !isGlobal(entry))
+  if (!mixed) return doc.title
+  return `全局与项目${doc.title === '工作偏好' ? '偏好' : doc.title}`
 }
 
-function indexContent(name: string, all: DocumentGroup[], links: LinkedSource[], mcpOnly: boolean,
-  options: DocumentOptions & { maxLines: number; maxBytes: number }, selected: Set<DocumentGroup>, map: IndexMap, preview = false): string {
-  let { maxLines: remainingLines, maxBytes: remainingBytes } = options
-  const inline = all.filter((doc) => selected.has(doc))
-  const blocks = inlineBlocks(inline)
-  const fits: Fits = (lines) => lines.length <= remainingLines && markdownBytes(lines) <= remainingBytes
-  const reserve = (lines: string[]) => {
-    remainingLines -= lines.length
-    remainingBytes -= markdownBytes(lines)
-    return lines
+function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGroup>, concise = false) {
+  const blocks: NavigationRow[] = [{ line: `# ${boundedLabel(name, 160)}` }]
+  const entries: Entry[] = []
+  let linked = false
+  for (const scope of sections) {
+    const global = scope.heading === '## 全局'
+    const inline = scope.docs.filter((doc) => selected.has(doc))
+    const external = scope.docs.filter((doc) => !selected.has(doc) && (global || !doc.entries.some(isGlobal) || doc.local))
+    const reference = scope.heading.startsWith('### ')
+    if (!inline.length && !external.length) continue
+    if (reference && !linked) {
+      blocks.push({ line: linkedHeading })
+      linked = true
+    }
+    blocks.push({ line: scope.heading })
+    if (global) blocks.push({ line: globalNote })
+    const simpleGlobal = global && inline.length === 1 && !inline[0].classify && scope.entries(inline[0]).every(shortEntry)
+    for (const doc of inline) {
+      const rows = scope.entries(doc)
+      if (!reference && !simpleGlobal) {
+        const title = doc.classify ? `专题 · ${doc.title}` : doc.title
+        blocks.push({ line: `### ${markdownLabel(title)}` })
+      }
+      if (reference) blocks.push({ line: `**${doc.classify ? '专题 · ' : ''}${markdownLabel(doc.title)}**` })
+      blocks.push({ line: entryBlocks(rows).join('\n\n') })
+      entries.push(...presentedEntries(rows, doc.linked))
+    }
+    if (external.length && inline.length && !reference) blocks.push({ line: '### 更多文档' })
+    let topics = false
+    for (const doc of external) {
+      if (!inline.length && !reference && doc.classify && !doc.local && !topics) {
+        blocks.push({ line: '### 专题' })
+        topics = true
+      }
+      const label = concise && !doc.classify && !doc.entries.some(isGlobal) ? '' : ` — ${markdownLabel(documentLabel(doc))}`
+      blocks.push({ line: `- ${markdownCode(doc.path)}${label}`, document: doc })
+    }
   }
-  const primaryDocs = map.primary.filter((doc) => !selected.has(doc))
-  const directories = map.directories
-  const listed = mcpOnly ? directories : primaryDocs
-  const primaryTotal = primaryDocs.reduce((count, doc) => count + doc.entries.length, 0)
-  const total = map.total
-  const mapHeading = inline.length
-    ? `## 知识地图（${total} 条核心记忆 · ${inline.length} 份文档已内联 · ${all.length - inline.length} 份独立文档）`
-    : `## 知识地图（${primaryDocs.length} 份文档 · ${primaryTotal} 条核心记忆）`
-  const mcpNotice = 'MCP-only 模式：当前项目不生成本地记忆文档，请通过 MCP 工具读写与检索记忆。'
-  const prefix = '# '
-  const required = [...(mcpOnly ? [mcpNotice] : []), mapHeading]
-  const spaced = [...(mcpOnly ? ['', mcpNotice] : []), '', mapHeading]
-  const pathLines = listed.map((doc) => map.paths.get(doc)!)
-  const details = fits([prefix, ...spaced, ...pathLines]) ? spaced : required
-  const base = [prefix, ...details]
-  const navigation = fits([...base, ...pathLines]) ? pathLines : listed.length ? [omittedDocuments(listed.length)] : []
-  const protectedBytes = fits([...base, ...navigation]) ? markdownBytes(navigation) : 0
-  const label = boundedLabel(name, Math.min(160, remainingBytes - markdownBytes(base) - protectedBytes))
-  const title = label ? prefix + label : '# Memory'
-  const heading = fits([title, ...details]) ? reserve([title, ...details]) : reserve(fits([title]) ? [title] : [])
-  const protectedLinks = map.links
-  if (inline.length) {
-    const basic = navigationRows(listed, (lines) => fits([...lines, ...protectedLinks]), pathLines)
-    const required = [...basic.map(({ line }) => line), ...protectedLinks]
-    const requiredLines = required.length + lineCount(blocks.join('\n') + '\n')
-    if (requiredLines > remainingLines || markdownBytes([...required, ...blocks]) > remainingBytes)
-      return ''
-    if (preview) return [...heading, ...required, ...blocks].join('\n') + '\n'
-    remainingLines -= lineCount(blocks.join('\n') + '\n')
-    remainingBytes -= markdownBytes(blocks)
+  return { blocks, entries }
+}
+
+function markdownIndex(blocks: NavigationRow[], tight = false) {
+  let content = ''
+  let previousPath = false
+  for (const { line, document } of blocks) {
+    if (content && !tight && !(previousPath && document)) content += '\n'
+    content += line + '\n'
+    previousPath = !!document
   }
-  const rows = navigationRows(listed, (lines) => fits([...lines, ...protectedLinks]), pathLines)
-  reserve(rows.map(({ line }) => line))
-  // Give the existing summary priority over optional relationship details when links are present.
-  const summary = links.length ? reserve(summaryLines(primaryDocs, (lines) => fits([...lines, ...protectedLinks]))) : undefined
-  const relations = reserve(relationLines(directories, (lines) => fits([...lines, ...protectedLinks])))
-  const primarySummary = summary ?? reserve(summaryLines(primaryDocs, fits))
-  const protectedLinkBytes = markdownBytes(protectedLinks)
-  if (remainingBytes > protectedLinkBytes && !mcpOnly) {
-    const primaryHintBudget = remainingBytes - protectedLinkBytes
-    const leftover = addTitleHints(rows, primaryHintBudget, options.purpose)
-    remainingBytes -= primaryHintBudget - leftover
+  return content
+}
+
+function boundedIndex(name: string, sections: Scope[], selected: Set<DocumentGroup>,
+  fits: (content: string) => boolean): { entries: Entry[]; content: string; blocks?: NavigationRow[] } | undefined {
+  const layout = indexLayout(name, sections, selected)
+  const { blocks, entries } = layout
+  const full = markdownIndex(blocks)
+  if (fits(full)) return { entries, content: full, blocks }
+  if (selected.size) return undefined
+  const tight = markdownIndex(blocks, true)
+  if (fits(tight)) return { entries, content: tight }
+  const minimal = indexLayout(name, sections, selected, true).blocks
+  const concise = markdownIndex(minimal, true)
+  if (fits(concise)) return { entries, content: concise }
+
+  // The full set of paths exceeds the budget. Keep the highest priority prefix,
+  // reserving the notice even when a source heading or a topic label is too long.
+  const notice = '另有文档未列出，请查看投影目录。'
+  const kept: NavigationRow[] = []
+  let lastPath = 0
+  for (const block of minimal) {
+    if (!fits(markdownIndex([...kept, block, { line: notice }], true))) break
+    kept.push(block)
+    if (block.document) lastPath = kept.length
   }
-  const external = all.filter((doc) => !selected.has(doc))
-  const linked = reserve(linkedExpanded(links, external, mcpOnly, remainingLines, remainingBytes, options.purpose, all))
-  return [...heading, ...rows.map(({ line }) => line), ...relations, ...primarySummary, ...linked, ...blocks].map((line) => line + '\n').join('')
+  const prefix = kept.slice(0, lastPath || 1)
+  const content = markdownIndex([...prefix, { line: notice }], true)
+  return { entries, content: fits(content) ? content : fits(notice + '\n') ? notice + '\n' : '' }
 }
 
 interface ProjectionPlan {
@@ -825,20 +648,6 @@ interface ProjectionPlan {
   paths: Map<string, string[]>
   lines: number
   bytes: number
-}
-
-function inlineBlocks(docs: DocumentGroup[]) {
-  const blocks: string[] = []
-  let previous = ''
-  for (const doc of docs) {
-    const source = doc.linked ? `引用项目 · ${doc.linked.name}` : doc.groupName ? `分组 · ${doc.groupName}` : '当前项目'
-    if (previous !== source) {
-      blocks.push('', `## ${markdownLabel(source)} · 已内联全文`)
-      previous = source
-    }
-    blocks.push('', markdownDocument(doc, 3).slice(0, -1))
-  }
-  return blocks
 }
 
 function grouped<T, K>(items: T[], key: (item: T) => K) {
@@ -854,19 +663,17 @@ function grouped<T, K>(items: T[], key: (item: T) => K) {
 
 function candidateOrder(candidates: DocumentGroup[], docBytes: number) {
   const sizes = new Map(candidates.map((doc) => [doc, Buffer.byteLength(markdownDocument(doc))]))
-  const ordered = candidates.filter((doc) => sizes.get(doc)! <= docBytes)
-    .sort((a, b) => sizes.get(a)! - sizes.get(b)!)
-  const own = ordered.filter(({ path }) => path.startsWith('project/'))
-  const groups = ordered.filter(({ groupName }) => groupName !== undefined)
-  const linked = grouped(ordered.filter(({ linked }) => linked), (doc) => doc.linked!.id)
-  const result = [...own.filter(({ path }) => path === 'project/preferences.md'),
-    ...own.filter(({ path }) => path !== 'project/preferences.md'), ...groups]
-  let round = 0
-  let sources = [...linked.values()]
-  while (sources.length) {
-    for (const docs of sources) result.push(docs[round])
-    round++
-    sources = sources.filter((docs) => docs.length > round)
+  const eligible = candidates.filter((doc) => sizes.get(doc)! <= docBytes)
+  const priority = (doc: DocumentGroup) => doc.classify ? order.length : categoryOrder(doc.entries[0].category)
+  return eligible.sort((a, b) => priority(a) - priority(b)
+    || sizes.get(a)! - sizes.get(b)! || compare(a.path, b.path))
+}
+
+function linkedCandidates(candidates: DocumentGroup[], docBytes: number) {
+  const lists = [...grouped(candidates, (doc) => doc.linked!.id).values()].map((docs) => candidateOrder(docs, docBytes))
+  const result: DocumentGroup[] = []
+  for (let round = 0; lists.some((list) => list.length > round); round++) {
+    for (const list of lists) if (list[round]) result.push(list[round])
   }
   return result
 }
@@ -880,8 +687,6 @@ function projectionPlan(db: DB, ctx: DocumentContext, machineId: string, include
   const mcpOnly = options.mcpOnly ?? isMcpOnly(ctx)
   const maxLines = Math.min(projection.index_max_lines, indexLimit(options.maxLines, projection.index_max_lines))
   const maxBytes = Math.min(projection.index_max_bytes, indexLimit(options.maxBytes, projection.index_max_bytes))
-  const limits = { ...options, maxLines, maxBytes }
-  const fits = (content: string) => lineCount(content) <= maxLines && Buffer.byteLength(content) <= maxBytes
   const paths = new Map<string, string[]>()
   const selected = new Set<DocumentGroup>()
   const loaded = new Set<string>()
@@ -892,58 +697,51 @@ function projectionPlan(db: DB, ctx: DocumentContext, machineId: string, include
     for (const row of rows) loaded.add(row.id)
   }
   const eligible = !mcpOnly && 'project' in ctx
-  let compact: string | undefined
+  const sections = scopes(mcpOnly ? docs.filter((doc) => doc.topology) : docs, mcpOnly ? [] : links)
+  const fits = (content: string) => lineCount(content) <= maxLines && Buffer.byteLength(content) <= maxBytes
+  const layout = () => boundedIndex(name, sections, selected, fits)
+  let compact = false
   if (eligible && !links.length && !docs.some((doc) => doc.topology || doc.local || doc.classify)) {
-    const entries = docs.flatMap(({ entries }) => entries).sort(entryOrder)
+    const entries = docs.flatMap((doc) => doc.entries)
     if (entries.length && entries.length <= INLINE_MAX_ENTRIES && entries.reduce((n, row) => n + minimumBytes(row), 0) <= INLINE_MAX_BYTES) {
       hydrate(docs)
-      const content = markdownDocument({ path: 'index.md', title: name, classify: true, local: false, entries })
-      if (fits(content) && lineCount(content) <= INLINE_MAX_LINES && Buffer.byteLength(content) <= INLINE_MAX_BYTES) {
-        compact = content
-        for (const doc of docs) selected.add(doc)
-      }
+      for (const doc of docs) selected.add(doc)
+      const content = layout()?.content
+      compact = !!content && lineCount(content) <= INLINE_MAX_LINES && Buffer.byteLength(content) <= INLINE_MAX_BYTES
+      if (!compact) selected.clear()
     }
   }
-  const directories = docs.filter(({ topology }) => topology)
-  const primary = [...directories, ...docs.filter((doc) => !doc.linked && !doc.topology)]
-  const map: IndexMap = {
-    total: new Set(docs.flatMap(({ entries }) => entries.map(({ id }) => id))).size,
-    primary, directories,
-    paths: new Map(primary.map((doc) => [doc, `- ${markdownCode(doc.path)}`])),
-    links: linkedNavigation(links, docs, true, (lines) =>
-      lines.length <= maxLines / 4 && markdownBytes(lines) <= maxBytes / 4, true),
-  }
   const { inline_doc_max_entries: maxEntries, inline_doc_max_bytes: docBytes } = projection
-  if (eligible && !compact && maxEntries && docBytes) {
+  // Reserve space for navigation before spending the remaining budget on complete documents.
+  if (eligible && !compact && maxEntries && docBytes && layout()?.blocks) {
     const candidates = docs.filter((doc) => !doc.local && !doc.topology && doc.entries.length <= maxEntries &&
       doc.entries.reduce((n, entry) => n + minimumBytes(entry), 0) <= docBytes)
     const batches = [candidates.filter((doc) => !doc.groupName && !doc.linked),
       candidates.filter((doc) => doc.groupName), candidates.filter((doc) => doc.linked)]
-    let usedLines = 0
-    let usedBytes = 0
     for (const batch of batches) {
-      if (usedLines + 3 > maxLines || usedBytes >= maxBytes) break
       hydrate(batch)
-      for (const doc of candidateOrder(batch, docBytes)) {
-        const block = markdownDocument(doc, 3)
-        const lines = lineCount(block) + 1
-        const bytes = Buffer.byteLength(block) + 1
-        if (usedLines + lines > maxLines || usedBytes + bytes > maxBytes) continue
+      const ordered = batch[0]?.linked ? linkedCandidates(batch, docBytes) : candidateOrder(batch, docBytes)
+      for (const doc of ordered) {
         selected.add(doc)
-        const preview = indexContent(name, docs, links, false, limits, selected, map, true)
-        if (preview && fits(preview)) {
-          usedLines += lines
-          usedBytes += bytes
-        } else selected.delete(doc)
+        if (!layout()) selected.delete(doc)
       }
     }
   }
   const inline = docs.filter((doc) => selected.has(doc))
   const external = docs.filter((doc) => !selected.has(doc))
-  const content = compact ?? indexContent(name, docs, links, mcpOnly, limits, selected, map)
-  if (!content || !fits(content)) throw Error('Projection index exceeds configured budget')
-  const entries = compact ? presentedEntries(inline.flatMap((doc) => doc.entries).sort(entryOrder))
-    : inline.flatMap((doc) => presentedEntries(doc.entries, doc.linked))
+  const final = layout()!
+  const { entries } = final
+  let { content } = final
+  if (mcpOnly) {
+    const notice = 'MCP-only 模式：当前项目不生成本地记忆文档，请通过 MCP 工具读写与检索记忆。'
+    const preview = content.replace('\n', `\n\n${notice}\n`)
+    const fallback = notice + '\n'
+    content = fits(preview) ? preview : fits(fallback) ? fallback : ''
+  }
+  if (final.blocks && !mcpOnly) {
+    addTitleHints(final.blocks, maxBytes - Buffer.byteLength(content), options.purpose)
+    content = markdownIndex(final.blocks)
+  }
   for (const doc of docs) {
     for (const entry of doc.entries) {
       const targets = paths.get(entry.id) ?? []
@@ -953,7 +751,7 @@ function projectionPlan(db: DB, ctx: DocumentContext, machineId: string, include
     }
   }
   const index = { path: 'index.md', title: compact ? '核心记忆' : '知识地图', count: entries.length,
-    content, entries, ...(inline.length && !compact ? { isIndex: true } : {}) }
+    content, entries, ...(inline.length ? { isIndex: true } : {}) }
   return { mode: compact ? 'compact' : inline.length ? 'hybrid' : 'split', index, external, inline, paths,
     lines: lineCount(content), bytes: Buffer.byteLength(content) }
 }
@@ -968,44 +766,35 @@ export function buildDocuments(db: DB, ctx: DocumentContext, machine = machineSn
   }))]
 }
 
-export function renderIndex(db: DB, ctx: Context, machine = machineSnapshot(), options: DocumentOptions = {}): string {
+export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, options: DocumentOptions = {}): string {
   const sources = linkedSources(ctx)
-  const docs = documentGroups(db, ctx, sources, machine.machine_id, false)
+  const docs = documentGroups(db, ctx, sources, null, false)
   const mcpOnly = options.mcpOnly ?? isMcpOnly(ctx)
   const maxLines = Math.min(120, indexLimit(options.maxLines, 120))
   const maxBytes = Math.min(5700, indexLimit(options.maxBytes, 5700))
   const fits = (lines: string[]) => lines.length <= maxLines && markdownBytes(lines) <= maxBytes
-  const heading = [`# ${boundedLabel(ctx.project.name, 160)}`, '', mcpOnly
+  const lines = [`# ${boundedLabel(ctx.project.name, 160)}`, '', mcpOnly
     ? 'MCP-only 模式：请通过 MCP 工具读写与检索记忆。'
-    : `GhostMem · 请阅读 ${markdownCode(`${options.directory ?? '.memory'}/index.md`)} 查看知识地图与文档入口。`]
-  if (!fits(heading)) return ''
-  const lines = [...heading]
-  const primary = docs.filter((doc) => !doc.linked && !doc.local && !doc.topology)
-  const summary = summaryLines(primary, (rows) => fits([...lines, ...rows]))
-  lines.push(...summary)
-  const links = linkedNavigation(sources, docs, true, (rows) => fits([...lines, ...rows]))
-  lines.push(...links)
-  const categories = grouped(primary, (doc) => doc.groupName ?? '')
-  for (const doc of docs) {
-    if (doc.topology && !categories.has(doc.topology.group.name)) categories.set(doc.topology.group.name, [])
+    : `GhostMem · 请完整阅读 ${markdownCode(`${options.directory ?? '.memory'}/index.md`)}，操作前或遇阻时按关键词搜索。`]
+  if (!fits(lines)) return ''
+  let linked = false
+  for (const scope of scopes(docs, sources)) {
+    const reference = scope.heading.startsWith('### ')
+    const rows = scope.docs.filter((doc) => !doc.topology)
+    if (!rows.length) continue
+    const heading = [...(reference && !linked ? [linkedHeading] : []), scope.heading]
+    if (scope.heading === '## 全局') heading.push(globalNote)
+    if (!fits([...lines, ...heading])) continue
+    lines.push(...heading)
+    if (reference) linked = true
+    for (const doc of rows) {
+      const titles = scope.entries(doc).slice(0, 3).map(({ title }) => boundedLabel(briefText(title, 32), HINT_MAX_BYTES))
+      const label = boundedLabel(doc.title, 96)
+      const hint = `- ${label}：${titles.join('、')}`
+      if (fits([...lines, hint])) lines.push(hint)
+      else if (fits([...lines, `- ${label}`])) lines.push(`- ${label}`)
+    }
   }
-  for (const [group, items] of categories) {
-    const label = group ? `分组 · ${boundedLabel(group, 96)}` : '当前项目'
-    const counts = grouped(items.flatMap(({ entries }) => entries), (entry) => entry.category)
-    const line = counts.size ? `- ${label} · ${[...counts].map(([key, rows]) => `${categoryTitles[key]} ${rows.length} 条`).join(' · ')}` : `- ${label}`
-    if (fits([...lines, line])) lines.push(line)
-  }
-  const hints = primary.map((document) => ({ document, line: `- ${boundedLabel(document.title, 72)}` }))
-  const visible: NavigationRow[] = []
-  let available = maxBytes - markdownBytes(lines)
-  for (const row of hints) {
-    const cost = markdownBytes([row.line])
-    if (lines.length + visible.length >= maxLines || available < cost) break
-    visible.push(row)
-    available -= cost
-  }
-  addTitleHints(visible, available, 'injection')
-  lines.push(...visible.map(({ line }) => line))
   return lines.join('\n') + '\n'
 }
 

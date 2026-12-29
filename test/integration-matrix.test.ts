@@ -630,7 +630,7 @@ test(
         const content = bytes.toString('utf8')
         expect(content).toContain(marker)
         expect(content).toContain('.memory/index.md')
-        expect(content).toContain('and read or search the files it references')
+        expect(content).toContain('by keyword first and read relevant documents')
         expect(content).not.toMatch(/(?:overview|architecture|conventions|operations|contracts|pitfalls|preferences)\.md/)
         expect(content).toContain('memory_update')
         if (originalInstructionBytes)
@@ -826,7 +826,7 @@ test(
       expect(!existsSync(path) || !text(path).includes(marker)).toBe(true)
     }
 
-    // repo-full: new AGENTS.md with shared guidance and portable prefs, ignored by Git.
+    // repo-full: new AGENTS.md with shared guidance and project identity, ignored by Git.
     const fullAgents = join(repoFull, 'AGENTS.md')
     expect(existsSync(fullAgents)).toBe(true)
     const fullText = text(fullAgents)
@@ -840,10 +840,8 @@ test(
       'preferences.md',
     ])
       expect(fullText).not.toContain(category)
-    expect(fullText).toMatch(
-      /Project preference alpha[\s\S]*Global preference beta[\s\S]*Group preference gamma/,
-    )
-    expect(fullText).not.toMatch(/Machine preference secret|Machine local secret body/)
+    expect(fullText).toMatch(/Current project: [^\n]+\nGroups: /)
+    expect(fullText).not.toMatch(/Project preference alpha|Global preference beta|Group preference gamma|Machine preference secret|Machine local secret body/)
     const fullExclude = join(repoFull, '.git', 'info', 'exclude')
     expect(text(fullExclude)).toContain(excludeMarker)
     expect(text(fullExclude)).toContain('/AGENTS.md')
@@ -855,10 +853,8 @@ test(
     expect(projBytes.subarray(0, originalTracked.length).equals(originalTracked)).toBe(true)
     const projText = projBytes.toString('utf8')
     expect(projText).toContain(marker)
-    expect(projText).toMatch(
-      /Project preference alpha[\s\S]*Global preference beta[\s\S]*Group preference gamma/,
-    )
-    expect(projText).not.toContain('Machine preference secret')
+    expect(projText).toMatch(/Current project: [^\n]+\nGroups: /)
+    expect(projText).not.toMatch(/Project preference alpha|Global preference beta|Group preference gamma|Machine preference secret/)
     const projExclude = join(repoProjOnly, '.git', 'info', 'exclude')
     expect(text(projExclude)).not.toContain(excludeMarker)
     expect(text(projExclude)).not.toContain('/AGENTS.md')
@@ -878,7 +874,7 @@ test(
     expect(statSync(fullAgents, { bigint: true }).mtimeNs).toBe(stable.mtimeNs)
     expect(statSync(fullAgents, { bigint: true }).ino).toBe(stable.ino)
 
-    // Add and update portable preferences: both repos update on sync.
+    // Preference changes affect the index only.
     const added = f.json([
       'add',
       '--project',
@@ -894,7 +890,7 @@ test(
     f.run(['sync'], { cwd: repoFull })
     for (const path of [fullAgents, projAgents]) {
       const updated = text(path)
-      expect(updated).toContain('Auto synced preference updated summary')
+      expect(updated).not.toContain('Auto synced preference updated summary')
       expect(updated).not.toContain('Machine preference secret')
     }
     const updatedProjBytes = readFileSync(projAgents)

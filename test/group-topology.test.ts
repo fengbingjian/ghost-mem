@@ -113,8 +113,8 @@ async function ui() {
 test('member repositories have a directory with responsibilities, normalized origins, and current project first', () => {
   const { frontend, backend } = fixture()
   const categories = projected(frontend, 'index.md')
-  expect(categories).toContain('1 份文档 · 0 条核心记忆')
-  expect(categories).toContain('`groups/ecommerce/members.md` — 电商 · 分组成员与关系 · 2 个项目')
+  expect(categories).toContain('## 分组 · 电商')
+  expect(categories).toContain('`groups/ecommerce/members.md` — 电商 · 分组成员与关系')
   expect(run('inject', '--cwd', frontend)).toContain('.memory/index.md')
   for (const [cwd, current, sibling] of [[frontend, 'frontend', 'backend'], [backend, 'backend', 'frontend']]) {
     const doc = projected(cwd)
@@ -140,9 +140,8 @@ test('projection preserves identifiers in the index, headings, and group member 
   const members = projected(frontend)
   const conventions = projected(frontend, 'project/conventions.md')
   expect(index).toContain('# quick_bots_test\n')
-  expect(index).toContain('- **quick_relay**：')
-  expect(index).toContain('**quick_bots_test**（当前项目）')
-  expect(index).toContain('**cx_m_2**')
+  expect(index).toContain('## 分组 · quick_relay')
+  expect(index).not.toContain('cx_m_2')
   expect(members).toContain('# quick_relay · 分组成员与项目关系\n')
   expect(members).toContain('### quick_bots_test（当前项目）')
   expect(members).toContain('### cx_m_2\n')
@@ -299,8 +298,8 @@ test('Web edits honor config hashes and group and project previews expose ordere
   for (const params of [`projectId=${web.id}`, `groupId=${group.id}`]) {
     const { files } = await request(`/api/projection-preview?${params}`)
     expect(files.map((file: { path: string }) => file.path)).toEqual(['index.md', memberPath, 'groups/ecommerce/overview.md'])
-    expect(files[0].content).toContain('1 条核心记忆')
-    expect(files[0].content).toContain('2 个项目')
+    expect(files[0].content).toContain('groups/ecommerce/overview.md')
+    expect(files[0].content).toContain(memberPath)
     expect(files[1]).toMatchObject({ path: memberPath, kind: 'members', count: 2, entries: [] })
     expect(files[1].content).toContain('维护订单状态。')
     expect(files[1].content).toContain('跨端共享订单契约。')
@@ -326,12 +325,9 @@ test('Web edits honor config hashes and group and project previews expose ordere
 test('index.md and project-mode AGENTS.md summarize group member relations and paths safely', async () => {
   const { frontend, backend, group, web, api } = fixture()
   const frontendIndex = readFileSync(join(frontend, '.memory', 'index.md'), 'utf8')
-  expect(frontendIndex).toContain('## 分组成员关系')
-  expect(frontendIndex).toContain(group.name)
-  expect(frontendIndex).toContain(group.description)
-  expect(frontendIndex).toContain(`**frontend**（当前项目） — \`${frontend}\``)
-  expect(frontendIndex).toContain(`**backend** — \`${backend}\``)
-  expect(frontendIndex).toContain(api.description)
+  expect(frontendIndex).toContain('## 分组 · ' + group.name)
+  expect(frontendIndex).toContain('groups/ecommerce/members.md')
+  expect(frontendIndex).not.toContain(backend)
 
   // Make backend's AGENTS.md git-tracked while frontend has no AGENTS.md (untracked/local).
   writeFileSync(join(backend, 'AGENTS.md'), '# Backend team notes\n')
@@ -345,21 +341,14 @@ test('index.md and project-mode AGENTS.md summarize group member relations and p
   const switched = await request('/api/clients/mode', 'POST', { mode: 'project', expectedConfigHash: configHash })
   expect(switched.committed).toBe(true)
 
-  // Untracked frontend/AGENTS.md gets local paths so the agent immediately knows sibling directories.
-  const frontendAgents = readFileSync(join(frontend, 'AGENTS.md'), 'utf8')
-  expect(frontendAgents).toContain('### Project & Group Overview')
-  expect(frontendAgents).toContain(web.description)
-  expect(frontendAgents).toContain(`**Group · ${group.name}**`)
-  expect(frontendAgents).toContain(`**frontend** (current) — \`${frontend}\``)
-  expect(frontendAgents).toContain(`**backend** — \`${backend}\``)
-
-  // Tracked backend/AGENTS.md gets portable remote addresses and avoids leaking personal local paths.
-  const backendAgents = readFileSync(join(backend, 'AGENTS.md'), 'utf8')
-  expect(backendAgents).toContain('# Backend team notes')
-  expect(backendAgents).toContain('### Project & Group Overview')
-  expect(backendAgents).toContain(api.description)
-  expect(backendAgents).toContain(`**Group · ${group.name}**`)
-  expect(backendAgents).toContain(web.repo_identity!)
-  expect(backendAgents).not.toContain(frontend)
-  expect(backendAgents).not.toContain(backend)
+  for (const [cwd, name] of [[frontend, web.name], [backend, api.name]]) {
+    const agents = readFileSync(join(cwd, 'AGENTS.md'), 'utf8')
+    expect(agents).toContain('Current project: ' + name)
+    expect(agents).toContain('Groups: ' + group.name)
+    expect(agents).not.toContain(frontend)
+    expect(agents).not.toContain(backend)
+    expect(agents).not.toContain(web.repo_identity!)
+    expect(agents.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(6)
+  }
+  expect(readFileSync(join(backend, 'AGENTS.md'), 'utf8')).toContain('# Backend team notes')
 })

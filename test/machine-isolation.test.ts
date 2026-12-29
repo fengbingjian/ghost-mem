@@ -139,7 +139,7 @@ test('A36 projection machine invalidation, managed local cleanup, modified confl
   expect(existsSync(localPath)).toBe(true)
   expect(readFileSync(localPath, 'utf8')).toContain('local content')
   const index = readFileSync(join(f.project, '.memory/index.md'), 'utf8')
-  expect(index).toMatch(/local\/project\.md.*1 条/)
+  expect(index).toMatch(/local\/project\.md.*本机记忆/)
   expect(f.ok('A', ['machine', 'label', 'Renamed'])).toContain('Renamed')
   expect(existsSync(localPath)).toBe(true)
   f.ok('B', ['sync'])

@@ -129,7 +129,7 @@ test('A44 template API writes use config hashes and synchronize template memorie
   const revision = await api(a, 'PATCH', memoryPath, { content: 'Revised', expectedVersion: memory.json.memory.version })
   expect(revision.status, revision.body).toBe(200)
   const aggregate = join(f.project, '.memory', 'index.md')
-  expect(readFileSync(aggregate, 'utf8')).toMatch(/## 来自公共模板 · Shared[\s\S]*Revised/)
+  expect(readFileSync(aggregate, 'utf8')).toMatch(/> 来自公共模板 · Shared[\s\S]*Revised/)
   expect(existsSync(join(f.project, '.memory', 'project', 'overview.md'))).toBe(false)
   expect((await api(a, 'GET', `/api/memories?projectId=${project.id}&scopeType=template&status=active`)).json.memories).toMatchObject([{ id: revision.json.memory.id }])
   const noTemplateInDefaultList = await api(a, 'GET', '/api/memories')
@@ -231,7 +231,7 @@ test('compact preview exposes the indexed entry and predicts the paths of draft 
   expect((await prediction({ ...global, scopeType: 'global', scopeId: 'global' })).json.paths.sort())
     .toEqual(['.memory/index.md', '.notes/project/preferences.md'])
   expect((await api(a, 'POST', memoryPath, { ...global, scope_type: 'global', tier: 'core', category: 'preferences' })).status).toBe(200)
-  expect(readFileSync(join(second, '.memory/index.md'), 'utf8')).toMatch(/## 全局偏好[\s\S]*Shared review context/)
+  expect(readFileSync(join(second, '.memory/index.md'), 'utf8')).toMatch(/## 全局[\s\S]*Shared review context/)
   expect(readFileSync(join(f.project, '.notes/project/preferences.md'), 'utf8')).toContain(global.content)
 })
 
