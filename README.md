@@ -91,6 +91,9 @@ GhostMem's index has one entry point per project, `.memory/index.md`, backed by 
 ```text
 .memory/
 ├── index.md                         # L0: scope sections with inline entries and document paths
+├── global/
+│   ├── <category>.md
+│   └── topics/<topic-slug>.md
 ├── project/
 │   ├── preferences.md               # one file per category
 │   ├── overview.md | architecture.md | conventions.md | operations.md | contracts.md | pitfalls.md
@@ -103,7 +106,8 @@ GhostMem's index has one entry point per project, `.memory/index.md`, backed by 
 │   ├── <category>.md
 │   └── topics/<topic-slug>.md
 ├── local/
-│   ├── project.md                   # current-machine project memories (plus allowed global machine entries)
+│   ├── global.md                    # current-machine global memories
+│   ├── project.md                   # current-machine project memories
 │   ├── groups/<group-slug>.md
 │   └── links/<name>-<hash>.md
 └── .manifest.json
@@ -111,15 +115,15 @@ GhostMem's index has one entry point per project, `.memory/index.md`, backed by 
 
 Only non-empty documents are written; `members.md` is generated for every attached group. Topic and linked-directory slugs are lowercase ASCII; non-ASCII, colliding, or reserved topic names fall back to `topic-<hash>`, and linked directories use the normalized project name plus a hash prefix. Machine-local rows never merge into portable documents. Linked directories carry only one hop of the source project's own active portable core memories—no groups, templates, sessions, or transitive links.
 
-**Routing.** Each active core memory has one scope and one locality. Own-project entries route to `project/`, group-scope entries to `groups/<slug>/`; portable entries without a topic go to `<scope>/<category>.md`, and those with one go to `<scope>/topics/<slug>.md`. Machine-local entries aggregate into the single `local/` file for their scope and are grouped by category or topic inside that file. Referenced public templates embed into the referencing scope's documents (group references take precedence over project references; global templates apply only when `scopes.allow_global_read` is enabled). Global portable core entries appear before project entries in the same category/topic document, and current-machine global entries go to `local/project.md`. Linked entries carry read-only markers and source metadata.
+**Routing.** Each active core memory has one scope and one locality. Own-project entries route to `project/`, group-scope entries to `groups/<slug>/`; portable entries without a topic go to `<scope>/<category>.md`, and those with one go to `<scope>/topics/<slug>.md`. Machine-local entries aggregate into the single `local/` file for their scope and are grouped by category or topic inside that file. Referenced public templates embed into the referencing scope's documents (group references take precedence over project references; global templates apply only when `scopes.allow_global_read` is enabled). Global portable entries and globally referenced templates use `global/` when external. Current-machine global entries go to `local/global.md`. Linked entries carry read-only markers and source metadata.
 
 **Index modes.** Projection selects one of three layouts for `index.md`:
 
 - **compact** — 1–6 visible core memories with no topics, groups, links or current-machine entries can fit entirely in `index.md` within 120 lines, 4000 UTF-8 bytes and the configured limits. A project with no memories or other scopes starts with its name.
-- **hybrid** — GhostMem considers whole portable documents with up to `inline_doc_max_entries` entries (default 6) and `inline_doc_max_bytes` rendered bytes (default 3072). It considers the current project and global defaults first, then groups and direct links. Linked sources take turns. Within each scope, the strict order is preferences, conventions, operations, pitfalls, overview, architecture, contracts, then topics. Within the same category, smaller documents come first, with ties resolved by path.
+- **hybrid** — With selective inlining enabled, complete global documents get first use of the index budget. GhostMem then considers project, group and linked documents within the per-document limits. Linked sources take turns. Within each scope, the strict order is preferences, conventions, operations, pitfalls, overview, architecture, contracts, then topics. Within the same category, smaller documents come first, with ties resolved by path.
 - **split** — External files hold all entries when no document fits or either selective inline limit is zero. Local files and `members.md` always stay external.
 
-The index shows global defaults, current project, groups, direct read-only links and local files in that order. Project exceptions take precedence. The project name uses a level-one heading, scopes use level two and content buckets use level three. Short entries use bold titles in a list. Longer entries retain their Markdown under bold titles. Mixed global and project documents share one path. When embedded, their entries appear in their respective sections. When external, both sections list the same path with their own titles. The file separates both scopes.
+The index shows global defaults, current project, groups, direct read-only links and local files in that order. Project exceptions take precedence. The project name uses a level-one heading, scopes use level two and content buckets use level three. Short entries use bold titles in a list. Longer entries retain their Markdown under bold titles. Global and project entries have separate documents and independent inline decisions.
 
 Search, previews and draft predictions use the same plan. The canonical path for an embedded entry is `index.md`. External rows show a path, a readable label and up to five title hints per scope as space permits. The limits are `projection.index_max_lines` (40–500, default 200) and `projection.index_max_bytes` (2048–32768, default 12288). GhostMem reserves paths before keywords and signals omitted documents. Workspace bundles preserve the receiving machine's policy.
 
@@ -178,7 +182,7 @@ ghostmem add --template frontend --title 'State boundaries' --content 'Keep serv
 ghostmem template detach frontend --project payments
 ```
 
-Template memories are L1 `core` rows scoped to the template (portable or machine-local). Group references embed entries in the group’s documents. Direct project and enabled global references embed entries in the project’s documents unless an attached group already references the template. The Markdown labels template sources. Renaming a template updates those labels. Detaching it removes its entries, and deleting it clears its references. `template create/rename/delete` and `attach/detach` are also available in **记忆中心 > 公共模板** with optimistic config-hash checks.
+Template memories are L1 `core` rows scoped to the template (portable or machine-local). Group references embed entries in the group’s documents. Direct project references take precedence over global references. Group references take precedence over both. The Markdown labels template sources. Renaming a template updates those labels. Detaching it removes its entries, and deleting it clears its references. `template create/rename/delete` and `attach/detach` are also available in **记忆中心 > 公共模板** with optimistic config-hash checks.
 
 Built-in Chinese presets (`ghostmem template presets` / `template install <slug|all>`):
 
@@ -309,7 +313,7 @@ ghostmem add --cwd /path/to/repo --title 'External drive' \
   --tier core --locality machine
 ```
 
-Use `--locality machine` to create a machine-local memory. Each machine sees only its own local entries in `.memory/local/project.md` and `.memory/local/groups/<slug>.md`. Portable core memories aggregate into seven categories (`overview`, `architecture`, `conventions`, `operations`, `contracts`, `pitfalls`, `preferences`) or into `topics/` when `--topic` is set. `preferences` covers workflow, response style, and Git and collaboration habits. When `scopes.allow_global_read` is enabled, portable global core memories appear before project entries in the same category or topic documents, and current-machine global core memories appear in `.memory/local/project.md`. Group previews retain their own scope. `ghostmem search` supports `--category` and `--topic`, and `.memory/index.md` prioritizes preferences and conventions.
+Use `--locality machine` to create a machine-local memory. Each machine sees only its own local entries in `.memory/local/project.md` and `.memory/local/groups/<slug>.md`. Portable core memories aggregate into seven categories (`overview`, `architecture`, `conventions`, `operations`, `contracts`, `pitfalls`, `preferences`) or into `topics/` when `--topic` is set. `preferences` covers workflow, response style, and Git and collaboration habits. When `scopes.allow_global_read` is enabled, portable global core memories appear first in the index or in separate `global/` files. Current-machine global core memories appear in `.memory/local/global.md`. Group previews retain their own scope. `ghostmem search` supports `--category` and `--topic`, and `.memory/index.md` prioritizes preferences and conventions.
 
 Core writes require an exact, case-sensitive category ID without surrounding whitespace. Omitting `category` on creation selects `conventions`. Omitting it on update preserves the current category. Project `episodic` notes can use free-form categories such as `debug`. Moving one to a non-project scope promotes it to core and requires an explicit core category. Automatic `session_summary` entries cannot be promoted this way.
 

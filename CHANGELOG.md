@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Global defaults now take priority in the index. Overflow and machine-local global entries use separate `global/` and `local/global.md` paths. Run `ghostmem sync` to refresh existing projections.
+
 - Task search retains object words in focused follow-ups and combines separate keyword and phrase rankings. Shared instructions guide agents to refine follow-up queries when details are missing.
 - Added task-oriented recall to CLI, MCP and Web search. Claude Code can inject relevant portable project rules and procedures when a prompt is submitted. Re-run `ghostmem init --agents claude` to register the new hook.
 

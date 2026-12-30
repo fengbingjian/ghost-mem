@@ -458,7 +458,7 @@ test('A51 template references deduplicate at their owning scope and update and d
   const owners = [
     { cwd: direct.cwd, id: direct.id, prefix: 'project', local: 'local/project.md' },
     { cwd: grouped.cwd, id: grouped.id, prefix: 'groups/platform', local: 'local/groups/platform.md' },
-    { cwd: global.cwd, id: global.id, prefix: 'project', local: 'local/project.md' },
+    { cwd: global.cwd, id: global.id, prefix: 'global', local: 'local/global.md' },
   ]
   for (const owner of owners) {
     const categoryPath = `${owner.prefix}/contracts.md`

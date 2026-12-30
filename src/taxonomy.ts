@@ -117,9 +117,10 @@ export function projectLinkSlugs(projects: ReadonlyArray<{ id: string; name: str
   }))
 }
 
-export function documentPath({ category, topic, groupSlug, linkSlug, locality, slug }: {
-  category: string; topic?: string | null; groupSlug?: string; linkSlug?: string; locality?: string; slug?: string
+export function documentPath({ category, topic, groupSlug, linkSlug, locality, slug, global }: {
+  category: string; topic?: string | null; groupSlug?: string; linkSlug?: string; locality?: string; slug?: string; global?: boolean
 }): string {
+  if (global && (groupSlug !== undefined || linkSlug !== undefined)) throw Error('Invalid global projection scope')
   if (groupSlug !== undefined && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(groupSlug))
     throw new Error('Invalid projection group slug')
   if (slug !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw Error('Invalid projection topic slug')
@@ -127,9 +128,10 @@ export function documentPath({ category, topic, groupSlug, linkSlug, locality, s
     throw new Error('Invalid linked project slug')
   if (locality === 'machine') {
     if (linkSlug) return `local/links/${linkSlug}.md`
-    return groupSlug ? `local/groups/${groupSlug}.md` : 'local/project.md'
+    if (groupSlug) return `local/groups/${groupSlug}.md`
+    return global ? 'local/global.md' : 'local/project.md'
   }
-  const root = linkSlug ? `links/${linkSlug}` : groupSlug ? `groups/${groupSlug}` : 'project'
+  const root = linkSlug ? `links/${linkSlug}` : groupSlug ? `groups/${groupSlug}` : global ? 'global' : 'project'
   coreCategory(category)
   return topic ? `${root}/topics/${slug ?? topicSlug(topic)}.md` : `${root}/${category}.md`
 }

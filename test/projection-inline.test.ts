@@ -197,7 +197,7 @@ test('lingyuan separates global defaults from project workflows and renders only
   expect(external.path).toBe('project/pitfalls.md')
 })
 
-test('split ordering and portable Hook isolation include direct links and mixed documents', () => {
+test('split ordering and portable Hook isolation include direct links and separate scopes', () => {
   const peer = source('Peer')
   const group = command('group', 'create', 'Team')
   command('group', 'add', group.id, '--project', project.id)
@@ -216,13 +216,15 @@ test('split ordering and portable Hook isolation include direct links and mixed 
   seed('秘密', '本机', { owner: peer.id, machine: 'A', topic: '本机专题' })
   expect(hook()).toBe(before)
   expect(before).toMatch(/## 全局[\s\S]*## 当前项目[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*### Peer/)
-  const [index, mixed] = documents()
+  const [index, defaults] = documents()
   expect(index.content).toMatch(/## 全局[\s\S]*工作偏好：默认[\s\S]*## 当前项目[\s\S]*工作偏好：preferences[\s\S]*### 专题[\s\S]*支付[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*## 本机/)
-  expect([...index.content.matchAll(/project\/([a-z]+)\.md/g)].map((match) => match[1])).toEqual(['preferences', ...categories])
-  expect(mixed.content).toMatch(/## 全局[\s\S]*默认[\s\S]*## 当前项目[\s\S]*preferences/)
+  expect([...index.content.matchAll(/project\/([a-z]+)\.md/g)].map((match) => match[1])).toEqual(categories)
+  expect(defaults.path).toBe('global/preferences.md')
+  expect(defaults.content).toContain('默认')
+  expect(defaults.content).not.toContain('## 当前项目')
 })
 
-test('large mixed documents show scope-specific hints and one physical file', () => {
+test('large project documents leave global defaults in the index', () => {
   config.scopes.allow_global_read = true
   const global = seed('默认推送', '及时推送', { owner: 'global', category: 'conventions' })
   const own = seed('当次授权', '明确授权后才推送', { category: 'conventions' })
@@ -230,15 +232,51 @@ test('large mixed documents show scope-specific hints and one physical file', ()
   for (let i = 0; i < 50; i++) seed(`项目规则 ${i}`, '正文', { category: 'conventions' })
   const [index, file] = documents()
   const [defaults, current] = index.content.split('## 当前项目')
-  expect(defaults).toContain('`project/conventions.md` — 开发规范：默认推送')
+  expect(defaults).toContain('**默认推送** — 及时推送')
+  expect(defaults).not.toContain('project/conventions.md')
   expect(defaults).not.toContain('当次授权')
   expect(current).toContain('`project/conventions.md` — 开发规范：当次授权')
   expect(current).not.toContain('默认推送')
   expect(current.match(/项目规则 /g)).toHaveLength(4)
   expect(current.trimEnd()).toMatch(/…$/)
-  expect(file.count).toBe(52)
-  expect(paths().get(global)).toBe(file.path)
+  expect(file.count).toBe(51)
+  expect(file.content).not.toMatch(/全局|默认推送/)
+  expect(paths().get(global)).toBe('index.md')
   expect(paths().get(own)).toBe(file.path)
+})
+
+test('global defaults use the index budget and overflow into independent files', () => {
+  config.scopes.allow_global_read = true
+  const global = seed('默认', '规则'.repeat(600), { owner: 'global', category: 'preferences' })
+  for (let i = 0; i < 6; i++) seed(`偏好 ${i}`, '正文', { owner: 'global', category: 'preferences' })
+  const projectRule = seed('项目偏好', '正文', { category: 'preferences' })
+  expect(documents()[0].content).toContain('规则'.repeat(600))
+  expect(paths().get(global)).toBe('index.md')
+  config.projection.index_max_bytes = 2048
+  const [index, file] = documents()
+  expect(index.content).toContain('`global/preferences.md`')
+  expect(file.path).toBe('global/preferences.md')
+  expect(file.count).toBe(7)
+  expect(file.content).not.toContain('项目偏好')
+  expect(paths().get(global)).toBe(file.path)
+  expect(paths().get(projectRule)).toBe('index.md')
+})
+
+test('global and project topic names and machine files stay independent', () => {
+  config.scopes.allow_global_read = true
+  config.projection.inline_doc_max_entries = 0
+  const global = seed('默认', '全局正文', { owner: 'global', topic: 'Code Review' })
+  const own = seed('项目', '项目正文', { topic: 'code-review' })
+  const local = seed('本机默认', '全局本机', { owner: 'global', machine: 'A' })
+  const projectLocal = seed('本机项目', '项目本机', { machine: 'A' })
+  const mapping = paths()
+  expect(mapping.get(global)).toBe('global/topics/code-review.md')
+  expect(mapping.get(own)).toBe('project/topics/code-review.md')
+  expect(mapping.get(local)).toBe('local/global.md')
+  expect(mapping.get(projectLocal)).toBe('local/project.md')
+  const index = documents()[0].content
+  expect(index).toMatch(/## 本机[\s\S]*local\/global\.md[\s\S]*local\/project\.md/)
+  expect(renderIndex(db, context(), machine)).not.toMatch(/本机默认|本机项目/)
 })
 
 test('sync replaces an old managed index at the same memory revision and protects user edits', () => {

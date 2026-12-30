@@ -232,21 +232,27 @@ function documentGroups(db: DB, ctx: DocumentContext, links: LinkedSource[], mac
         topology: { group, members: groupMembers(ctx.snap.config, group.id, currentProjectId), currentProjectId },
       })
     }
-    const slugs = topicFileSlugs(rows.flatMap(({ locality, topic }) => locality === 'portable' && topic ? [topic] : []))
+    const topics = (global: boolean) => topicFileSlugs(rows.flatMap((row) =>
+      isGlobal(row) === global && row.locality === 'portable' && row.topic ? [row.topic] : []))
+    const globalTopics = topics(true)
+    const ownTopics = topics(false)
     const docs = new Map<string, DocumentGroup>()
     rows.sort(entryOrder)
     for (const row of rows) {
       const local = row.locality === 'machine'
-      const path = documentPath({ ...row, groupSlug, linkSlug: linked?.slug, slug: row.topic ? slugs.get(row.topic) : undefined })
+      const global = isGlobal(row)
+      const slugs = global ? globalTopics : ownTopics
+      const path = documentPath({ ...row, global, groupSlug, linkSlug: linked?.slug, slug: row.topic ? slugs.get(row.topic) : undefined })
       let doc = docs.get(path)
       if (!doc) {
-        const title = local ? `${target.name} · 本机记忆` : row.topic ?? labels[row.category]
+        const title = local ? `${global ? '全局' : target.name} · 本机记忆` : row.topic ?? labels[row.category]
         doc = { path, title, entries: [], classify: local || !!row.topic, local, linked, groupName: group?.name }
         docs.set(path, doc)
       }
       doc.entries.push(row)
     }
     result.push(...[...docs.values()].sort((a, b) => Number(a.local) - Number(b.local)
+      || Number(isGlobal(b.entries[0])) - Number(isGlobal(a.entries[0]))
       || Number(a.classify) - Number(b.classify)
       || (a.classify ? compare(a.title, b.title) : categoryOrder(a.entries[0].category) - categoryOrder(b.entries[0].category))))
   }
@@ -339,13 +345,7 @@ const globalNote = '全局为默认，项目特例优先。'
 function markdownDocument({ title, classify, local, entries, linked }: DocumentGroup): string {
   const blocks = [`# ${markdownLabel(title)}`]
   if (linked) blocks.push(`> 来自项目 ${markdownLabel(linked.name)} · 单向只读引用（内容变更请在来源项目中进行）`)
-  const defaults = entries.filter(isGlobal)
-  const own = entries.filter((entry) => !isGlobal(entry))
-  if (defaults.length) blocks.push('## 全局', globalNote, ...entryBlocks(defaults, classify, local))
-  if (own.length) {
-    if (defaults.length) blocks.push('## 当前项目')
-    blocks.push(...entryBlocks(own, classify, local))
-  }
+  blocks.push(...entryBlocks(entries, classify, local))
   return `${blocks.join('\n\n')}\n`
 }
 
@@ -532,25 +532,22 @@ function addTitleHints(rows: NavigationRow[], remainingBytes: number, purpose: D
 interface Scope {
   heading: string
   docs: DocumentGroup[]
-  entries: (doc: DocumentGroup) => RoutedEntry[]
 }
 
 function scopes(docs: DocumentGroup[], links: LinkedSource[]): Scope[] {
-  const all = (doc: DocumentGroup) => doc.entries
   const own = docs.filter((doc) => !doc.local && !doc.linked && !doc.groupName)
   const result: Scope[] = [
-    { heading: '## 全局', docs: own.filter((doc) => doc.entries.some(isGlobal)), entries: (doc) => doc.entries.filter(isGlobal) },
-    { heading: '## 当前项目', docs: own.filter((doc) => doc.entries.some((entry) => !isGlobal(entry))),
-      entries: (doc) => doc.entries.filter((entry) => !isGlobal(entry)) },
+    { heading: '## 全局', docs: own.filter((doc) => isGlobal(doc.entries[0])) },
+    { heading: '## 当前项目', docs: own.filter((doc) => !isGlobal(doc.entries[0])) },
   ]
   for (const [group, members] of grouped(docs.filter((doc) => !doc.local && doc.groupName), (doc) => doc.path.split('/')[1])) {
     const name = members[0].groupName ?? group
-    result.push({ heading: `## 分组 · ${markdownLabel(name)}`, docs: members, entries: all })
+    result.push({ heading: `## 分组 · ${markdownLabel(name)}`, docs: members })
   }
   for (const link of links) {
-    result.push({ heading: `### ${markdownLabel(link.name)}`, docs: docs.filter((doc) => !doc.local && doc.linked?.id === link.id), entries: all })
+    result.push({ heading: `### ${markdownLabel(link.name)}`, docs: docs.filter((doc) => !doc.local && doc.linked?.id === link.id) })
   }
-  result.push({ heading: '## 本机', docs: docs.filter((doc) => doc.local), entries: all })
+  result.push({ heading: '## 本机', docs: docs.filter((doc) => doc.local) })
   return result
 }
 
@@ -571,9 +568,9 @@ function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGrou
     }
     blocks.push({ line: scope.heading })
     if (global) blocks.push({ line: globalNote })
-    const simpleGlobal = global && inline.length === 1 && !inline[0].classify && scope.entries(inline[0]).every(shortEntry)
+    const simpleGlobal = global && inline.length === 1 && !inline[0].classify && inline[0].entries.every(shortEntry)
     for (const doc of inline) {
-      const rows = scope.entries(doc)
+      const rows = doc.entries
       if (!reference && !simpleGlobal) {
         const title = doc.classify ? `专题 · ${doc.title}` : doc.title
         blocks.push({ line: `### ${markdownLabel(title)}` })
@@ -590,8 +587,7 @@ function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGrou
         topics = true
       }
       const label = concise && !doc.classify ? '' : ` — ${markdownLabel(doc.title)}`
-      // A mixed file has one physical path but each scope advertises only its own entries.
-      blocks.push({ line: `- ${markdownCode(doc.path)}${label}`, document: { ...doc, entries: scope.entries(doc) } })
+      blocks.push({ line: `- ${markdownCode(doc.path)}${label}`, document: doc })
     }
   }
   return { blocks, entries }
@@ -710,13 +706,16 @@ function projectionPlan(db: DB, ctx: DocumentContext, machineId: string, include
   const { inline_doc_max_entries: maxEntries, inline_doc_max_bytes: docBytes } = projection
   // Reserve space for navigation before spending the remaining budget on complete documents.
   if (eligible && !compact && maxEntries && docBytes && layout()?.blocks) {
-    const candidates = docs.filter((doc) => !doc.local && !doc.topology && doc.entries.length <= maxEntries &&
-      doc.entries.reduce((n, entry) => n + minimumBytes(entry), 0) <= docBytes)
-    const batches = [candidates.filter((doc) => !doc.groupName && !doc.linked),
+    const candidates = docs.filter((doc) => !doc.local && !doc.topology &&
+      (isGlobal(doc.entries[0]) || doc.entries.length <= maxEntries) &&
+      doc.entries.reduce((n, entry) => n + minimumBytes(entry), 0) <= (isGlobal(doc.entries[0]) ? maxBytes : docBytes))
+    const batches = [candidates.filter((doc) => isGlobal(doc.entries[0])),
+      candidates.filter((doc) => !isGlobal(doc.entries[0]) && !doc.groupName && !doc.linked),
       candidates.filter((doc) => doc.groupName), candidates.filter((doc) => doc.linked)]
     for (const batch of batches) {
       hydrate(batch)
-      const ordered = batch[0]?.linked ? linkedCandidates(batch, docBytes) : candidateOrder(batch, docBytes)
+      const budget = batch.length && isGlobal(batch[0].entries[0]) ? maxBytes : docBytes
+      const ordered = batch[0]?.linked ? linkedCandidates(batch, budget) : candidateOrder(batch, budget)
       for (const doc of ordered) {
         selected.add(doc)
         if (!layout()) selected.delete(doc)
@@ -784,7 +783,7 @@ export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, op
     lines.push(...heading)
     if (reference) linked = true
     for (const doc of rows) {
-      const titles = scope.entries(doc).slice(0, 3).map(({ title }) => boundedLabel(briefText(title, 32), HINT_MAX_BYTES))
+      const titles = doc.entries.slice(0, 3).map(({ title }) => boundedLabel(briefText(title, 32), HINT_MAX_BYTES))
       const label = boundedLabel(doc.title, 96)
       const hint = `- ${label}：${titles.join('、')}`
       if (fits([...lines, hint])) lines.push(hint)

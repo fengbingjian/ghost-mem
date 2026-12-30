@@ -1817,7 +1817,7 @@ function readDocument(file, dirs, openMemory) {
           file.read_only ? h('strong', { text: entry.title || '未命名记忆' }) :
             button(entry.title || '未命名记忆', () => openMemory(entry), 'document-entry-link', 'memory'),
           entry.templateName && badge(`来自公共模板 · ${entry.templateName}`, 'accent'),
-          entry.global && badge(file.path === 'local/project.md' ? '全局本机记忆' : entry.category === 'preferences' && !entry.topic ? '全局偏好' : '全局记忆')),
+          entry.global && badge(file.path === 'local/global.md' ? '全局本机记忆' : entry.category === 'preferences' && !entry.topic ? '全局偏好' : '全局记忆')),
         entry.content.trim() !== entry.title.trim() && renderMarkdown(entry.content)))))
   }
   return body

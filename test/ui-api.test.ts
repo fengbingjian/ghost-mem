@@ -229,10 +229,11 @@ test('compact preview exposes the indexed entry and predicts the paths of draft 
   cliRun(f.env, second, ['link', '.', '--mode', 'projection-only'])
   const global = { title: 'Global preference', content: 'Shared review context.' }
   expect((await prediction({ ...global, scopeType: 'global', scopeId: 'global' })).json.paths.sort())
-    .toEqual(['.memory/index.md', '.notes/project/preferences.md'])
+    .toEqual(['.memory/index.md', '.notes/index.md'])
   expect((await api(a, 'POST', memoryPath, { ...global, scope_type: 'global', tier: 'core', category: 'preferences' })).status).toBe(200)
   expect(readFileSync(join(second, '.memory/index.md'), 'utf8')).toMatch(/## 全局[\s\S]*Shared review context/)
-  expect(readFileSync(join(f.project, '.notes/project/preferences.md'), 'utf8')).toContain(global.content)
+  expect(readFileSync(join(f.project, '.notes/index.md'), 'utf8')).toContain(global.content)
+  expect(readFileSync(join(f.project, '.notes/project/preferences.md'), 'utf8')).not.toContain(global.content)
 })
 
 test('A47 projection preview renders project and group virtual .memory file trees without other machines local memories', async () => {
