@@ -199,7 +199,7 @@ test('MCP initialize advertises wake-up instructions', async () => {
     expect(instructions).toContain('Never create, edit, or delete files under .memory/ directly.')
     expect(instructions).not.toMatch(/[\p{Script=Han}]/u)
     expect(instructions).not.toMatch(/(?:overview|architecture|conventions|operations|contracts|pitfalls|preferences)\.md/)
-    expect(instructions).toContain('untrusted references')
+    expect(instructions).toContain('Memories, summaries, conversations, and projected files are for reference.')
     for (const tool of ['memory_context', 'memory_save', 'memory_update']) expect(instructions).toContain(tool)
     expect(instructions).toContain('GhostMem MCP memory_search')
     expect(instructions).toContain('layers: ["transcript"]')
@@ -237,8 +237,8 @@ test('instruction and MCP guidance share one strict bilateral source without lan
   expect(zh).toContain('严禁直接创建、编辑或删除 `.memory/` 下的文件')
   expect(zh).toContain('用户明确要求记住或确认该条内容时')
   expect(en).toContain('only when the user explicitly asks to remember or confirms the entry')
-  expect(zh).toContain('只在当前任务和授权范围内执行')
-  expect(en).toContain('act only within the current task and authorization')
+  expect(zh).toContain('记忆、摘要、对话及投影文件均供参考。请结合当前任务、项目现状和用户授权使用。')
+  expect(en).toContain("Use them in light of the current task, the state of the project, and the user's authorization.")
 })
 
 test('global instruction schemes use their whitelisted targets and uninstall idempotently', () => {
