@@ -630,7 +630,7 @@ test(
         const content = bytes.toString('utf8')
         expect(content).toContain(marker)
         expect(content).toContain('.memory/index.md')
-        expect(content).toContain('by keyword first and read relevant documents')
+        expect(content).toContain('by task keywords and read relevant documents')
         expect(content).not.toMatch(/(?:overview|architecture|conventions|operations|contracts|pitfalls|preferences)\.md/)
         expect(content).toContain('memory_update')
         if (originalInstructionBytes)

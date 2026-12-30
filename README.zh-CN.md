@@ -191,7 +191,7 @@ ghostmem template detach frontend --project payments
 
 运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
 
-1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 优先把 `.memory/` 当本地文件阅读（从 `.memory/index.md` 开始），情景记忆、历史对话、未投影内容及所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
+1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 优先把 `.memory/` 当本地文件阅读（从 `.memory/index.md` 开始），本地结果不足或项目为 `mcp-only` 时用 `memory_search`，查历史对话时指定 `layers: ["transcript"]`，所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
 CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 10 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
