@@ -441,6 +441,13 @@ test('binding modes, inherited worktrees, index budget and unavailable cleanup',
   const slug = projectLinkSlugs([{ id: b.id, name: '中文' }, { id: c.id, name: 'Z'.repeat(100) }])
   expect(slug.get(b.id)).toBe(`project-${hash(b.id).slice(0, 12)}`)
   expect(slug.get(c.id)).toHaveLength(64)
+  const task = (cwd: string) => spawnSync(process.execPath, [cli, 'inject', '--source', 'claude-code', '--event', 'UserPromptSubmit'], {
+    cwd: root, env, encoding: 'utf8', input: JSON.stringify({ cwd, hook_event_name: 'UserPromptSubmit', prompt: 'guidance' }),
+  }).stdout
+  expect(task(worktree)).toContain('Keep own project guidance')
+  expect(task(worktree)).not.toContain('Keep group guidance')
+  run('unlink', worktree)
+  expect(task(worktree)).toBe('')
 }, 30_000)
 
 test('Web API supports selected existing projects in either direction and logical deletion cleans all inbound files', async () => {

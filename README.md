@@ -125,6 +125,8 @@ Search, previews and draft predictions use the same plan. The canonical path for
 
 `ghostmem inject` queries portable entries only, including those from direct links. The live view shows scope and title hints, with an index pointer or an MCP-only notice. The complete safety wrapper fits within 120 lines and 5700 bytes.
 
+Claude Code also recalls up to two project rules and two procedures on `UserPromptSubmit`. Run `ghostmem init --agents claude` again to register this hook on existing installs. It reads the prompt locally, looks up active portable core entries in the current project and skips oversized entries. It skips `mcp-only` bindings and respects the existing hook switches. Use MCP for missing details or past conversations.
+
 Tracked paths, pre-existing unknown files, symlinks, and conflicts in sibling worktrees never get clobbered—they force a safer mode or block publication. Check `stderr` and `ghostmem status`. Never edit projected Markdown directly; modified files are preserved and block reconciliation until moved aside before running `ghostmem sync`.
 
 ### Multi-Project Group Sharing & Worktrees
@@ -210,7 +212,7 @@ Setup, removal, and instruction changes save the affected files under `~/.ghostm
 
 | Agent / MCP Client | Integration |
 | --- | --- |
-| **Claude Code** | MCP user settings, fenced `SessionStart` injection, silent `Stop` / `PreCompact` / `SessionEnd` capture with project JSONL transcripts |
+| **Claude Code** | MCP user settings, fenced `SessionStart` and `UserPromptSubmit` injection, silent `Stop` / `PreCompact` / `SessionEnd` capture with project JSONL transcripts |
 | **Gemini CLI** | MCP, JSON `SessionStart` (`additionalContext`), `{}` capture responses (`AfterAgent` / `PreCompress` / `SessionEnd`); accepts `~/.gemini/tmp/**/chats/*.json` snapshots and degrades to manual `ingest` when transcript paths are missing |
 | **Codex CLI** | MCP TOML configuration and native capture Hooks (experimental), plus manual `ghostmem ingest` |
 | **OpenCode** | MCP entry written to `opencode.json` (`mcp.<name>` local command format); global instructions at `~/.config/opencode/AGENTS.md` (verified against local `opencode v2.6.0`) |
@@ -246,6 +248,7 @@ GhostMem exposes six stdio MCP tools: `memory_context`, `memory_search`, `memory
 For linked and unlinked projects, `memory_context` reports `policies.allow_global_read` and `policies.core_approval`. `memory_search` accepts the seven core category IDs as filters. Use `memory_update` with the memory ID and the fields to revise, such as `category` or `topic`.
 
 - `memory_search` and `ghostmem search` first require every term. After zero hits, eligible queries retry with any keyword group and rank by BM25 within the same filters. Separate CJK phrases with spaces or punctuation. Each CJK run keeps its ordered bigrams together. Queries without CJK need at least three words. The retry drops common English function words and requires two distinct groups including a word. Explicit FTS operators, command flags, absolute paths, recognized versions and error codes keep strict matching. Use `match: "strict"` or `--match strict` to require every term. The Web search test shows the executed FTS query.
+- Use `match: "task"` or `ghostmem search "check deployment permissions" --match task` for a request or a focused follow-up. The task mode ranks up to 64 distinct keywords with BM25 and interleaves rules, procedures, background and selected history within the result limit. It skips common words and standalone numbers. Short follow-ups retain object words such as `calendar` when paired with a specific keyword. Up to eight adjacent English phrases are ranked separately and can promote keyword matches. Search for a missing detail using the known entity and the detail. Refine the keywords if needed and verify the source before acting. Use `strict` for all-term matching.
 - To search archived conversations, pass `layers: ["transcript"]` to `memory_search`, then pass `session_id` (and optional `turn_start` / `turn_end`) to `memory_read`.
 - MCP authorization boundary resolves in strict order: startup pin (`--project UUID`, `--cwd PATH`, `GHOSTMEM_PROJECT`, `GHOSTMEM_CWD`) → advertised MCP roots → launch directory → restricted mode (diagnostics only). Passing an arbitrary `cwd` argument can only narrow within the granted boundary and cannot access other projects.
 - `--allow-global-admin` enables cross-project access for trusted administrative sessions only.

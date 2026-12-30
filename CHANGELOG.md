@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Task search retains object words in focused follow-ups and combines separate keyword and phrase rankings. Shared instructions guide agents to refine follow-up queries when details are missing.
+- Added task-oriented recall to CLI, MCP and Web search. Claude Code can inject relevant portable project rules and procedures when a prompt is submitted. Re-run `ghostmem init --agents claude` to register the new hook.
+
 - Eligible memory searches now retry empty results with keyword groups and BM25 ranking. The retry keeps CJK phrases together, filters common English function words and protects technical identifiers. Use `match: "strict"` in MCP or `--match strict` in the CLI to require every term. The Web search test shows the actual query.
 
 - Mixed external documents now appear under both global and project headings with up to five title hints per scope. The default inline limit is six entries per document. Agents check project rules before workflows and reuse sufficient context without repeating searches.

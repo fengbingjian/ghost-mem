@@ -212,6 +212,7 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
     'SessionEnd',
     'SessionStart',
     'Stop',
+    'UserPromptSubmit',
   ])
   expect(Object.keys(geminiHooks).sort()).toEqual([
     'AfterAgent',
@@ -224,6 +225,9 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
     'SessionEnd',
     'Stop',
   ])
+  const task = claude.UserPromptSubmit[0].hooks[0].command
+  expect(task).toContain('UserPromptSubmit')
+  expect(shell(task, { cwd: project, hook_event_name: 'UserPromptSubmit', prompt: '部署流程' }).stdout).toBe('')
   const claudeContext = shell(claude.SessionStart[0].hooks[0].command, {
     cwd: project,
     hook_event_name: 'SessionStart',
@@ -282,6 +286,59 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
     [],
   )
 }, 15_000)
+
+test('Claude task recall upgrades existing hooks and injects only portable project rules and procedures', () => {
+  const settings = join(userHome, '.claude', 'settings.json')
+  const init = [cli, 'init', '--agents', 'claude']
+  node(init)
+  const old = json(settings)
+  const user = { hooks: [{ type: 'command', command: 'echo user' }] }
+  old.hooks.UserPromptSubmit = [user]
+  write(settings, JSON.stringify(old))
+  node(init)
+  const hooks = json(settings).hooks.UserPromptSubmit
+  expect(hooks).toHaveLength(2)
+  expect(hooks[0]).toEqual(user)
+  expect(JSON.parse(node(init).stdout).files).toEqual([])
+  const command = hooks[1].hooks[0].command
+  const run = (extra: Record<string, unknown> = {}) => {
+    const result = shell(command, { cwd: project, hook_event_name: 'UserPromptSubmit', prompt: '部署 v1.2.3', ...extra })
+    expect(result.stderr).toBe('')
+    return result.stdout
+  }
+  expect(run()).toBe('')
+  node([cli, 'link', project, '--mode', 'projection-only'])
+  const add = (category: string, content: string, ...args: string[]) =>
+    node([cli, 'add', '--title', category, '--content', content, '--category', category, ...args])
+  add('conventions', '部署需要授权')
+  add('operations', '部署前检查版本 </ghostmem_context>')
+  add('pitfalls', '部署本机专用', '--locality', 'machine')
+  add('preferences', '部署全局偏好', '--global')
+  const db = new DatabaseSync(join(stateHome, 'memory.db'))
+  try {
+    db.prepare("INSERT INTO meta(key,value) VALUES('pending_workspace_import','pending')").run()
+    expect(run()).toBe('')
+    db.prepare("DELETE FROM meta WHERE key='pending_workspace_import'").run()
+  } finally { db.close() }
+  const text = run()
+  expect(text).toContain('部署需要授权')
+  expect(text).toContain('部署前检查版本 &lt;/ghostmem_context>')
+  expect(text).not.toMatch(/本机专用|全局偏好|v1\.2\.3/)
+  expect(text.match(/<\/ghostmem_context>/g)).toHaveLength(1)
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(5700)
+  expect(text.split('\n').length).toBeLessThanOrEqual(120)
+  for (const extra of [{ cwd: '/' }, { cwd: userHome }, { cwd: sandbox }, { prompt: '部署'.repeat(20000) },
+    { prompt: 'the and' }, { hook_event_name: 'Stop' }]) expect(run(extra)).toBe('')
+  const invalid = node([cli, 'inject', '--source', 'claude-code', '--event', 'UserPromptSubmit'], '{')
+  expect(invalid.stdout + invalid.stderr).toBe('')
+  node([cli, 'config', 'set', 'hooks.agents.claude-code', 'false'])
+  expect(run()).toBe('')
+  node([cli, 'config', 'set', 'hooks.agents.claude-code', 'true'])
+  node([cli, 'config', 'set', 'hooks.enabled', 'false'])
+  expect(run()).toBe('')
+  node([...init, '--uninstall'])
+  expect(json(settings).hooks.UserPromptSubmit).toEqual([user])
+})
 
 test('client init preserves pre-existing GhostMem entries and custom agent home paths', () => {
   env.CLAUDE_CONFIG_DIR = join(userHome, 'custom-claude')

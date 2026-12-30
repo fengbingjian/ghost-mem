@@ -48,6 +48,41 @@ const commonWords = new Set([
   'when', 'what', 'where', 'why', 'how', 'which', 'who', 'about', 'into', 'over', 'before', 'after', 'per', 'each',
 ])
 
+const taskWords = new Set([
+  'send', 'write', 'give', 'create', 'add', 'use', 'make', 'tell', 'draft', 'check', 'update', 'pull', 'get', 'put',
+  'using', 'need', 'want', 'ask', 'prepare', 'look', 'find', 'share', 'confirm', 'set', 'save', 'show', 'include',
+  'take', 'up', 'out', 'all', 'any', 'only', 'now', 'next', 'last', 'first', 'new', 'current', 'latest', 'right',
+  'appropriate', 'correct', 'relevant', 'usual', 'today', 'based', 'back', 'through', 'work', 'request', 'note',
+  'message', 'email', 'calendar', 'event', 'follow', 'team', 'meeting', 'short', 'final', 'brief', 'document',
+  'concise', 'summary', 'review', 'post', 'comment', 'inspect', 'record', 'notes', 'decision', 'personal', 'task', 'report',
+  '请帮', '帮我', '我们', '这个', '那个', '一下', '如何', '怎么', '什么', '需要', '进行', '当前', '相关', '是否', '可以',
+])
+
+const taskObjects = new Set(['calendar', 'email', 'meeting', 'message', 'event', 'document', 'report', 'note', 'notes'])
+
+export function buildTaskQueries(query: string) {
+  const terms = new Set<string>()
+  const objects = new Set<string>()
+  for (const word of tokens(query.toLowerCase(), false)) {
+    if (word.length < 2 || word === 'redacted' || commonWords.has(word) || /^\p{N}+$/u.test(word)) continue
+    if (taskObjects.has(word)) objects.add(word)
+    if (taskWords.has(word)) continue
+    terms.add(word)
+    if (terms.size === 64) break
+  }
+  // A short follow-up needs its object to distinguish, for example, a person's calendar from their other work.
+  if (terms.size > 0 && terms.size <= 3) {
+    for (const object of objects) terms.add(object)
+  }
+  const phrases = new Set<string>()
+  for (const pair of query.toLowerCase().matchAll(/\b([a-z]+)(?=\s+([a-z]+)\b)/gu)) {
+    if (terms.has(pair[1]) && terms.has(pair[2])) phrases.add(`${pair[1]} ${pair[2]}`)
+    if (phrases.size === 8) break
+  }
+  const expression = (words: Set<string>) => [...words].map((word) => `"${word}"`).join(' OR ')
+  return { keywords: expression(terms), phrases: expression(phrases) }
+}
+
 function requiresStrictMatch(query: string) {
   return /[\^*]|\b(?:AND|OR|NOT|NEAR)\b|(?:^|\s)--\S/u.test(query)
     || /(?:^|[\s`"'（(：:])(?:[.~]?\/|[a-z]:[\\/]|\\\\)\S/iu.test(query)

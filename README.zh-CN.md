@@ -125,6 +125,8 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 `ghostmem inject` 只查询便携条目，直接引用也遵循此规则。实时提示包含作用域、标题关键词和索引入口，`mcp-only` 项目显示 MCP 提示。含安全包装最多 120 行和 5700 B。
 
+Claude Code 在 `UserPromptSubmit` 时按当前请求召回最多两条项目规范和两条操作经验。已有安装可重新执行 `ghostmem init --agents claude` 注册。该 Hook 仅在本地读取请求，查询当前项目已生效的便携核心记忆，跳过超长条目和 `mcp-only` 绑定，沿用现有 Hook 开关。需要补查或读取历史对话时使用 MCP。
+
 遇到 Git 已跟踪路径、用户已有的未托管文件（包括未跟踪 `.ignore`）、符号链接或同仓库其他 worktree 冲突时，GhostMem 不会覆盖或隐藏用户文件，而是自动降级到更安全模式或中止发布并给出提示（可查看 `stderr` 与 `ghostmem status`）。请勿直接手工修改投影生成的 Markdown 文件；被修改的文件会被安全保留，移走后执行 `ghostmem sync` 即可恢复同步。
 
 ### 多项目 Group 共享与 Worktree
@@ -210,7 +212,7 @@ ghostmem init --rollback <backupId>
 
 | Agent / MCP 客户端 | 接入方式 |
 | --- | --- |
-| **Claude Code** | 用户级 MCP 配置、防注入围栏 `SessionStart` 与静默 `Stop` / `PreCompact` / `SessionEnd` 捕获（项目 JSONL 对话日志） |
+| **Claude Code** | 用户级 MCP 配置、防注入围栏 `SessionStart`、`UserPromptSubmit` 与静默 `Stop` / `PreCompact` / `SessionEnd` 捕获（项目 JSONL 对话日志） |
 | **Gemini CLI** | MCP、JSON 格式 `SessionStart`（`additionalContext`）与 `{}` 捕获响应（`AfterAgent` / `PreCompress` / `SessionEnd`）；支持 `~/.gemini/tmp/**/chats/*.json` 快照，缺少 `transcript_path` 时降级提示手动 `ingest` |
 | **Codex CLI** | MCP TOML 配置和原生捕获 Hook（实验性），也支持手动 `ghostmem ingest` |
 | **OpenCode** | 写入 `opencode.json` 的 `mcp.<name>` 本地命令格式；全局指令文件 `~/.config/opencode/AGENTS.md`（已在本机 `opencode v2.6.0` 实测通过） |
@@ -246,6 +248,7 @@ GhostMem 通过 stdio 暴露 6 个 MCP 工具：`memory_context`、`memory_searc
 无论项目是否已链接，`memory_context` 都在 `policies` 下返回 `allow_global_read` 和 `core_approval`。`memory_search` 支持按七个核心分类 ID 筛选。使用 `memory_update` 时传入记忆 ID 和要修订的字段，如 `category` 或 `topic`。
 
 - `memory_search` 和 `ghostmem search` 先匹配全部词。无结果时，符合条件的查询在相同筛选范围内按词组放宽，并按 BM25 排序。中文用空格或标点分组，连续汉字按顺序整体匹配。纯英文至少三个词，去掉常见功能词后仍需至少两个不同的组，且不能全是数字。显式 FTS 运算符、命令参数、绝对路径及可识别的版本号和错误码保持严格匹配。可通过 `match: "strict"` 或 `--match strict` 强制要求全部词命中。Web 搜索测试显示实际执行的 FTS 查询。
+- 按任务召回或补查时，使用 `match: "task"` 或 `ghostmem search "检查部署授权" --match task`。任务模式过滤常见词和独立数字，最多取 64 个不同关键词，按 BM25 分别排序，再轮流返回规范、操作、背景和所选历史层的结果。简短补查中，若有具体关键词，会保留 `calendar` 等对象词。最多八组相邻英文短语单独排序，用于提升相关关键词结果的排名。缺少信息时，用已知对象和缺失项的关键词补查，必要时换用更具体的关键词。执行前核对原文。要求全部词命中时用 `strict`。
 - 检索历史对话时，在 `memory_search` 中传入 `layers: ["transcript"]`，再用 `memory_read` 传入 `session_id`（以及可选的 `turn_start` / `turn_end` 范围）读取去噪轮次。
 - MCP 连接授权边界严格按优先级判定：启动显式绑定（`--project UUID`、`--cwd PATH`、`GHOSTMEM_PROJECT`、`GHOSTMEM_CWD`）→ 客户端提供的 MCP roots → 可靠已绑定的启动目录 → 受限模式（仅允许诊断信息）。工具调用中传入的 `cwd` 只能在已授权边界内收敛，无法伪造目录越权访问其他项目。
 - `--allow-global-admin` 仅限可信的全局管理会话显式开启。

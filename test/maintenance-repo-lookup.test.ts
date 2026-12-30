@@ -353,6 +353,11 @@ test.each(['scheduled', 'disabled'])('%s preserves route revisions and matched c
   f.save('First', routes)
   f.save('Second', 'other')
   f.save('Third', 'old')
+  // The fixture refers to M001–M003 in scan order. Saves can share a millisecond.
+  const timestamp = f.db.prepare('UPDATE memories SET updated_at=? WHERE title=?')
+  for (const [index, title] of ['First', 'Second', 'Third'].entries()) {
+    timestamp.run(new Date(index).toISOString(), title)
+  }
   writeFileSync(f.log + '.summary', routes)
   writeFileSync(f.log + '.operations', JSON.stringify([
     { action: 'conflict', targets: ['M001', 'M002'], reason: routes, evidence: [{ ref: 'M001', quote: routes }] },

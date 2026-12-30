@@ -1479,7 +1479,7 @@ async function searchTestPage(route) {
   const layers = recallChecks('检索层级', recallLayers, ['core', 'episodic'], transcriptHint)
   const scopes = recallChecks('作用范围', recallScopes, [], h('p', { class: 'field-help', text: '全不选时搜索此视角允许的全部范围' }))
   const compact = select([['false', '完整正文'], ['true', 'MCP 摘要 (compact)']], 'false')
-  const match = select([['auto', '自动放宽'], ['strict', '全部词匹配']], 'auto')
+  const match = select([['auto', '自动放宽'], ['strict', '全部词匹配'], ['task', '按任务召回']], 'auto')
   const linkedSource = select([['', '全部来源']], '')
   const sourceField = field('引用来源', linkedSource)
   const category = select([['', '全部分类'], ...dirs.categories.map(({ id, title }) => [id, title])], '')

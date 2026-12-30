@@ -16,6 +16,7 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parse, stringify } from 'yaml'
 import * as config from '../src/config.js'
+import { buildTaskQueries } from '../src/search-text.js'
 import { call } from '../src/memory.js'
 import { hash } from '../src/util.js'
 
@@ -468,6 +469,59 @@ describe('GhostMem MCP memory boundary', () => {
     expect(await value(client, 'memory_search', { query: '部署流程 授权管理' })).toHaveLength(1)
     expect(await value(client, 'memory_search', { query: '部署流程 授权管理' })).toMatchObject([{ id: phrase.id }])
     expect((await invoke(client, 'memory_search', { query, match: 'invalid' })).isError).toBe(true)
+  })
+
+  it('keeps the object of a focused follow-up and skips generic requests', () => {
+    expect(buildTaskQueries("Who manages Jake's calendar?").keywords).toContain('"calendar"')
+    for (const query of ['send email', 'draft meeting notes', '[REDACTED] email']) {
+      expect(buildTaskQueries(query)).toEqual({ keywords: '', phrases: '' })
+    }
+    expect(buildTaskQueries('release approval for staging, deployment').phrases).toBe('"release approval"')
+    expect(buildTaskQueries('alpha beta gamma delta epsilon zeta eta theta iota kappa').phrases.split(' OR ')).toHaveLength(8)
+    expect(buildTaskQueries('部署流程')).toEqual({ keywords: '"部署" OR "署流" OR "流程"', phrases: '' })
+    const query = Array.from({ length: 70 }, (_, i) => `term${i}`).join(' ')
+    expect(buildTaskQueries(query).keywords.split(' OR ')).toHaveLength(64)
+  })
+
+  it('promotes an exact phrase and keeps keyword-only matches in task results', async () => {
+    const { client } = await connect(setup.home, setup.a)
+    const file = join(setup.a, 'history.json')
+    const contents = ['release approval confirmed', 'approval release', 'staging rollback authorization checklist', 'unrelated']
+    writeFileSync(file, JSON.stringify(contents.map(content => ({ role: 'user', content }))))
+    cli(setup.a, setup.env, 'ingest', file, '--source', 'gemini-cli')
+    const search = (query: string) => value(client, 'memory_search', { query, match: 'task', layers: ['transcript'], compact: false })
+    const expected = contents.map(content => ({ content: expect.stringContaining(content) }))
+    expect((await search('release approval'))[0]).toMatchObject(expected[0])
+    expect(await search('release approval, staging, rollback, authorization, checklist')).toMatchObject([expected[0], expected[2], expected[1]])
+  })
+
+  it('task recall separates rules, procedures and explicit history without widening project access', async () => {
+    const { client } = await connect(setup.home, setup.a)
+    const rule = setup.add(setup.a, '登录授权', '先检查权限', '--category', 'conventions', '--topic', 'auth')
+    const procedure = setup.add(setup.a, '登录流程', '检查登录状态', '--category', 'operations', '--topic', 'auth')
+    setup.add(setup.b, '登录', '其他项目', '--category', 'operations')
+    const file = join(setup.a, 'history.json')
+    writeFileSync(file, JSON.stringify([{ role: 'user', content: '登录曾经失败' }]))
+    cli(setup.a, setup.env, 'ingest', file, '--source', 'gemini-cli')
+    const args = { query: '请帮我修复 v1.22.0 登录失败', match: 'task', layers: ['core', 'transcript'] }
+    const results = await value(client, 'memory_search', args)
+    expect(results).toMatchObject([{ id: rule.id }, { id: procedure.id }, { layer: 'transcript' }])
+    expect(await value(client, 'memory_search', { ...args, limit: 2 })).toEqual(results.slice(0, 2))
+    expect(await value(client, 'memory_search', { ...args, category: 'operations' })).toMatchObject([{ id: procedure.id }])
+    expect(await value(client, 'memory_search', { ...args, scopes: ['global'] })).toEqual([])
+    expect(await value(client, 'memory_search', { ...args, layers: ['core'] })).toHaveLength(2)
+    expect(await value(client, 'memory_search', { ...args, query: 'the and 123' })).toEqual([])
+    expect(await value(client, 'memory_search', { ...args, query: '' })).toEqual([])
+    const long = ['登录', ...Array.from({ length: 200 }, (_, i) => `term${i}`)].join(' ')
+    expect(await value(client, 'memory_search', { ...args, query: long })).toHaveLength(3)
+    expect(cli(setup.a, setup.env, 'search', args.query, '--match', 'task', '--layers', 'core,transcript')).toHaveLength(3)
+    setup.add(setup.a, '登录复核', '登录失败时检查授权', '--category', 'conventions', '--topic', 'auth')
+    const topicHits = await value(client, 'memory_search', { ...args, topic: 'auth', limit: 2 })
+    expect(topicHits).toMatchObject([{ category: 'conventions' }, { id: procedure.id }])
+    writeFileSync(file, JSON.stringify([{ role: 'user', content: 'Priya runs his calendar for Jake.' }]))
+    cli(setup.a, setup.env, 'ingest', file, '--source', 'gemini-cli')
+    const followup = await value(client, 'memory_search', { ...args, query: "Who manages Jake's calendar?", layers: ['transcript'], compact: false })
+    expect(followup).toMatchObject([{ content: expect.stringContaining('Priya runs his calendar') }])
   })
 
   it('A19 redacts persisted secrets and keeps fenced, multilingual FTS results parseable as JSON', async () => {

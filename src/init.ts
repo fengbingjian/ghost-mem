@@ -272,22 +272,16 @@ function setHooks(
   const events =
     agent === 'codex-cli'
       ? captureEvents[agent]
-      : ['SessionStart', ...captureEvents[agent]]
+      : ['SessionStart', ...(agent === 'claude-code' ? ['UserPromptSubmit'] : []), ...captureEvents[agent]]
   for (const event of events) {
     const old = hooks[event]
     if (old !== undefined && !Array.isArray(old))
       throw Error(`Expected an array at hooks.${event}`)
     const entries = old ?? []
-    const args =
-      event === 'SessionStart'
-        ? [cli, 'inject', '--source', agent]
-        : [
-            join(dirname(cli), 'hook-entry.js'),
-            '--source',
-            agent,
-            '--event',
-            event,
-          ]
+    const args = event === 'SessionStart' || event === 'UserPromptSubmit'
+      ? [cli, 'inject', '--source', agent]
+      : [join(dirname(cli), 'hook-entry.js'), '--source', agent]
+    if (event !== 'SessionStart') args.push('--event', event)
     const next = hookCommand({ command: node, args })
     const groupsWithHooks = entries.map((group: unknown) =>
       object(group, `hooks.${event}`),

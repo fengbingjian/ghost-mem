@@ -138,7 +138,7 @@ function searchTest(db: DB, snap: ConfigSnapshot, machine: ReturnType<typeof loa
   if (!/^\d+$/.test(limitInput) || limit < 1 || limit > 100) throw new HttpError(400, 'limit must be an integer from 1 to 100')
   const query = input.get('query') ?? ''
   const match = input.get('match') ?? 'auto'
-  if (match !== 'auto' && match !== 'strict') throw new HttpError(400, 'match must be auto or strict')
+  if (match !== 'auto' && match !== 'strict' && match !== 'task') throw new HttpError(400, 'match must be auto, strict or task')
 
   const start = performance.now()
   const { results, ftsQuery } = call(db, ctx, 'memory_search_details', {

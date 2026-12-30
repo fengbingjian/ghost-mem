@@ -513,6 +513,11 @@ test('search test matches live MCP recall and enforces project, status and machi
   expect(await search({ query: '模拟器cx2 异常' })).toMatchObject({
     ftsQuery: '("模拟 拟器" AND "cx2") OR "异常"', total: hits.length,
   })
+  const task = await search({ query: '请帮我检查 v1.2.3 模拟器', match: 'task', layers: 'transcript' })
+  expect(task).toMatchObject({ params: { match: 'task' }, total: 1 })
+  expect(task.ftsQuery).toContain('"模拟" OR "拟器"')
+  expect(ids(task)).toEqual([transcript.id])
+  expect(await search({ query: 'the and', match: 'task' })).toMatchObject({ ftsQuery: '', total: 0 })
   expect(await search({ query: '…' })).toMatchObject({ ftsQuery: '', total: 0 })
   expect(await search({ query: '' })).toMatchObject({ ftsQuery: '', total: hits.length })
   const all = await search({ projectId: '', scopes: '' })

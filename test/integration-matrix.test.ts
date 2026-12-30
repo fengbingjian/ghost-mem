@@ -593,7 +593,7 @@ test(
         expect(hooks, `${id} should have hooks`).toBeTruthy()
         const expectedEvents =
           id === 'claude-code'
-            ? ['SessionStart', 'Stop', 'PreCompact', 'SessionEnd']
+            ? ['SessionStart', 'UserPromptSubmit', 'Stop', 'PreCompact', 'SessionEnd']
             : id === 'gemini-cli'
               ? ['SessionStart', 'AfterAgent', 'PreCompress', 'SessionEnd']
               : ['Stop', 'PreCompact', 'SessionEnd']
@@ -609,7 +609,7 @@ test(
             command.includes('ghostmem:init-v1:'),
           )
           expect(owned, `${id} missing owned hook for ${event}`).toHaveLength(1)
-          if (event === 'SessionStart') {
+          if (event === 'SessionStart' || event === 'UserPromptSubmit') {
             expect(owned[0]).toContain('inject')
             expect(owned[0]).toContain(id)
           } else {

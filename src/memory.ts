@@ -7,7 +7,7 @@ import { redact } from './security/redact.js'
 import { hash, now, uuid, fault } from './util.js'
 import { categoryIds, coreCategory, normalizeTopic, diagnoseTopic, type Category } from './taxonomy.js'
 import { projectedMemoryPaths } from './projection/render.js'
-import { buildFtsQuery, buildBroadenedFtsQuery, coreCategorySearchText, titleTokens, tokenizeForFtsIndex } from './search-text.js'
+import { buildFtsQuery, buildBroadenedFtsQuery, buildTaskQueries, coreCategorySearchText, titleTokens, tokenizeForFtsIndex } from './search-text.js'
 import { assertImportReady } from './bundle/recovery.js'
 export { buildFtsQuery, tokenizeForFtsIndex } from './search-text.js'
 
@@ -718,8 +718,68 @@ function review(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   })
 }
 
+const taskCategories = [
+  ['preferences', 'conventions', 'contracts'],
+  ['operations', 'pitfalls'],
+  ['overview', 'architecture'],
+]
+
+function searchTask(db: DB, ctx: ScopeContext, args: Args, human: boolean, query: ReturnType<typeof buildTaskQueries>, categories?: string[], portableOnly = false) {
+  const limit = args.limit ?? 10
+  const window = query.phrases ? Math.min(100, Math.max(20, limit * 3)) : limit
+  const lookup = (match: string) => search(db, ctx, { ...args, limit: window }, human, match, categories, portableOnly)
+  const keywords = lookup(query.keywords)
+  if (!query.phrases || !keywords.length) return keywords
+
+  // Rank within the same authorized layer. A phrase can promote a keyword hit but cannot add a new source.
+  const phraseRanks = new Map(lookup(query.phrases).map((row, index) => [row.id, index + 1]))
+  return keywords.map((row, index) => {
+    const phraseRank = phraseRanks.get(row.id)
+    const score = 1 / (11 + index) + (phraseRank ? 0.3 / (10 + phraseRank) : 0)
+    return { row, score }
+  }).sort((a, b) => b.score - a.score).slice(0, limit).map(({ row }) => row)
+}
+
+export function recallProjectTask(db: DB, ctx: ScopeContext, prompt: string) {
+  const match = buildTaskQueries(redact(prompt))
+  if (!match.keywords || !ctx.project) return []
+  const args = { layers: ['core'], scopes: ['project'], limit: 2, compact: false }
+  const groups = taskCategories.slice(0, 2).map((categories) =>
+    searchTask(db, ctx, args, false, match, categories, true))
+  const entries: Pick<MemoryRow, 'category' | 'title' | 'content'>[] = []
+  for (const group of groups) {
+    for (const row of group) {
+      if ('tier' in row && 'content' in row && typeof row.content === 'string') {
+        entries.push({ category: row.category, title: row.title, content: row.content })
+      }
+    }
+  }
+  return entries
+}
+
 function searchWithDetails(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   const query = (args.query ?? '').trim()
+  if (args.match === 'task') {
+    const task = buildTaskQueries(redact(query))
+    const ftsQuery = [task.keywords, task.phrases].filter(Boolean).join(' OR ')
+    if (!task.keywords) return { results: [], ftsQuery }
+    const layers = args.layers ?? ['core', 'episodic']
+    const limit = args.limit ?? 10
+    const groups = args.category !== undefined ? [undefined] : taskCategories
+    const queues = layers.includes('core') ? groups.map((categories) =>
+      searchTask(db, ctx, { ...args, layers: ['core'] }, human, task, categories)) : []
+    for (const layer of ['episodic', 'transcript']) {
+      if (layers.includes(layer)) queues.push(searchTask(db, ctx, { ...args, layers: [layer] }, human, task))
+    }
+    const results = []
+    for (let i = 0; i < limit && results.length < limit; i++) {
+      for (const queue of queues) {
+        if (queue[i]) results.push(queue[i])
+        if (results.length === limit) break
+      }
+    }
+    return { results: withDocumentPaths(db, ctx, human, results), ftsQuery }
+  }
   let ftsQuery = buildFtsQuery(query)
   let results = search(db, ctx, args, human, ftsQuery)
   if (!results.length && args.match !== 'strict' && ftsQuery.includes(' AND ')) {
@@ -729,10 +789,10 @@ function searchWithDetails(db: DB, ctx: ScopeContext, args: Args, human: boolean
       results = search(db, ctx, args, human, ftsQuery)
     }
   }
-  return { results, ftsQuery }
+  return { results: withDocumentPaths(db, ctx, human, results), ftsQuery }
 }
 
-function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: string) {
+function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: string, categories?: string[], portableOnly = false) {
   const category = args.category === undefined ? undefined : coreCategory(args.category)
   const topic = args.topic === undefined ? undefined : normalizeTopic(args.topic)
   const hasTaxonomyFilter = category !== undefined || topic !== undefined
@@ -752,6 +812,7 @@ function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: st
   if (tiers.length) {
     const params: (string | null)[] = [...scope.params, JSON.stringify(tiers)]
     if (category) params.push(category)
+    if (categories) params.push(JSON.stringify(categories))
     if (topic !== undefined) params.push(topic)
     if (match) params.push(match)
     const rows = db
@@ -759,8 +820,10 @@ function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: st
         `SELECT ${qualifiedMemoryColumns}, ${match ? 'bm25(memories_fts)' : '0'} AS rank FROM memories m
       ${match ? 'JOIN memories_fts ON memories_fts.rowid = m.rowid_id' : ''}
       WHERE m.status = 'active' AND ${scope.sql} AND m.tier IN (SELECT value FROM json_each(?))
+      ${portableOnly ? "AND m.locality = 'portable'" : ''}
       ${hasTaxonomyFilter ? "AND m.tier='core'" : ''}
       ${category ? `AND m.category = ?` : ''}
+      ${categories ? 'AND m.category IN (SELECT value FROM json_each(?))' : ''}
       ${topic !== undefined ? 'AND m.topic IS ?' : ''}
       ${match ? 'AND memories_fts MATCH ?' : ''} ORDER BY rank, m.updated_at DESC, m.id DESC LIMIT ?`,
       )
@@ -791,6 +854,7 @@ function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: st
       rank: number
       content: string
       ts: string
+      id: string
     })[]
     matches.push(
       ...rows.map(({ rank, content, ...row }) => ({
@@ -808,6 +872,10 @@ function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: st
     .sort((a, b) => a.rank - b.rank || b.time.localeCompare(a.time))
     .slice(0, limit)
     .map((match) => match.result)
+  return results
+}
+
+function withDocumentPaths(db: DB, ctx: ScopeContext, human: boolean, results: ReturnType<typeof search>) {
   const coreResults = results.filter((row): row is ReturnType<typeof memoryResult> | ReturnType<typeof linkedMemoryResult> => 'tier' in row && row.tier === 'core')
   const machine = machineId()
   const paths = ctx.project && coreResults.length
