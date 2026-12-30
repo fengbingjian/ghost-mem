@@ -32,7 +32,7 @@ const binding = z
 export const projectionSchema = z.strictObject({
   index_max_lines: z.int().min(40).max(500).default(200),
   index_max_bytes: z.int().min(2048).max(32768).default(12288),
-  inline_doc_max_entries: z.int().min(0).max(20).default(3),
+  inline_doc_max_entries: z.int().min(0).max(20).default(6),
   inline_doc_max_bytes: z.int().min(0).max(8192).default(3072),
 })
 

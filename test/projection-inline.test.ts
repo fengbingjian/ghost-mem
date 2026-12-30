@@ -14,7 +14,7 @@ import { hash, uuid } from '../src/util.js'
 
 const cli = resolve('dist/cli.js')
 const machine = { machine_id: 'A', label: 'A', hash: '' }
-const defaults = { index_max_lines: 200, index_max_bytes: 12288, inline_doc_max_entries: 3, inline_doc_max_bytes: 3072 }
+const defaults = { index_max_lines: 200, index_max_bytes: 12288, inline_doc_max_entries: 6, inline_doc_max_bytes: 3072 }
 let root: string, state: string, cwd: string, db: DatabaseSync, project: Project, config: Config
 const disk = (path = 'index.md') => join(cwd, '.memory', path)
 const read = (path?: string) => readFileSync(disk(path), 'utf8')
@@ -180,16 +180,21 @@ test('lingyuan separates global defaults from project workflows and renders only
   const body = '1. 检查分支\n2. 创建 PR\n\n```sh\ngit status\n```'
   seed('新建 PR 工作流', body, { category: 'operations' })
   seed('语音', '录音', { topic: 'voice' })
-  for (let i = 0; i < 4; i++) seed('规范' + i, '正文', { category: 'conventions' })
+  seed('先读索引', '无需重复检索', { owner: 'global', category: 'conventions' })
+  seed('分支命名', '使用开发分支', { category: 'conventions' })
+  const rule = seed('合入限制', '必须走 PR', { category: 'conventions' })
+  seed('声纹选择', '统一模型', { category: 'conventions' })
+  seed('排查', 'x'.repeat(3072), { category: 'pitfalls' })
   const [index, external] = documents()
-  expect(index.content).toMatch(/^# lingyuan\n\n## 全局\n\n全局为默认，项目特例优先。\n\n- \*\*语言\*\* — 中文/)
+  expect(index.content).toMatch(/^# lingyuan\n\n## 全局\n\n全局为默认，项目特例优先。\n\n### 工作偏好\n\n- \*\*语言\*\* — 中文/)
   expect(index.content).toContain('### 操作与工具\n\n**新建 PR 工作流**\n\n' + body)
-  expect(index.content).toMatch(/## 当前项目[\s\S]*### 工作偏好[\s\S]*### 操作与工具[\s\S]*### 专题 · voice[\s\S]*### 更多文档/)
+  expect(index.content).toMatch(/## 当前项目[\s\S]*### 工作偏好[\s\S]*### 开发规范[\s\S]*必须走 PR[\s\S]*### 操作与工具[\s\S]*### 专题 · voice[\s\S]*### 更多文档/)
   expect(index.content).not.toMatch(/^####|^### 新建|知识地图|核心摘要|已内联全文/m)
-  expect(index.entries.slice(0, 2).map(({ id }) => id)).toEqual([global, own])
+  expect(index.entries[0].id).toBe(global)
   expect(paths().get(global)).toBe('index.md')
   expect(paths().get(own)).toBe('index.md')
-  expect(external.path).toBe('project/conventions.md')
+  expect(paths().get(rule)).toBe('index.md')
+  expect(external.path).toBe('project/pitfalls.md')
 })
 
 test('split ordering and portable Hook isolation include direct links and mixed documents', () => {
@@ -212,9 +217,28 @@ test('split ordering and portable Hook isolation include direct links and mixed 
   expect(hook()).toBe(before)
   expect(before).toMatch(/## 全局[\s\S]*## 当前项目[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*### Peer/)
   const [index, mixed] = documents()
-  expect(index.content).toMatch(/## 全局[\s\S]*全局与项目偏好[\s\S]*## 当前项目[\s\S]*### 专题[\s\S]*支付[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*## 本机/)
-  expect([...index.content.matchAll(/project\/([a-z]+)\.md/g)].map((match) => match[1])).toEqual(categories)
+  expect(index.content).toMatch(/## 全局[\s\S]*工作偏好：默认[\s\S]*## 当前项目[\s\S]*工作偏好：preferences[\s\S]*### 专题[\s\S]*支付[\s\S]*## 分组 · Team[\s\S]*## 引用项目（单向只读）[\s\S]*## 本机/)
+  expect([...index.content.matchAll(/project\/([a-z]+)\.md/g)].map((match) => match[1])).toEqual(['preferences', ...categories])
   expect(mixed.content).toMatch(/## 全局[\s\S]*默认[\s\S]*## 当前项目[\s\S]*preferences/)
+})
+
+test('large mixed documents show scope-specific hints and one physical file', () => {
+  config.scopes.allow_global_read = true
+  const global = seed('默认推送', '及时推送', { owner: 'global', category: 'conventions' })
+  const own = seed('当次授权', '明确授权后才推送', { category: 'conventions' })
+  db.prepare("UPDATE memories SET created_at='2024-01-01' WHERE id=?").run(own)
+  for (let i = 0; i < 50; i++) seed(`项目规则 ${i}`, '正文', { category: 'conventions' })
+  const [index, file] = documents()
+  const [defaults, current] = index.content.split('## 当前项目')
+  expect(defaults).toContain('`project/conventions.md` — 开发规范：默认推送')
+  expect(defaults).not.toContain('当次授权')
+  expect(current).toContain('`project/conventions.md` — 开发规范：当次授权')
+  expect(current).not.toContain('默认推送')
+  expect(current.match(/项目规则 /g)).toHaveLength(4)
+  expect(current.trimEnd()).toMatch(/…$/)
+  expect(file.count).toBe(52)
+  expect(paths().get(global)).toBe(file.path)
+  expect(paths().get(own)).toBe(file.path)
 })
 
 test('sync replaces an old managed index at the same memory revision and protects user edits', () => {
@@ -280,13 +304,13 @@ test.each(['inline_doc_max_bytes', 'inline_doc_max_entries'])('zero %s preserves
   expect(documents()[0].count).toBe(0)
 })
 
-test('three entries and 3072 rendered bytes fit, four entries and 3073 bytes split atomically', () => {
-  const ids = ['one', 'two', 'three'].map((title) => seed(title, '中文🙂', { topic: 'Design' }))
+test('six entries and 3072 rendered bytes fit, seven entries and 3073 bytes split atomically', () => {
+  const ids = ['one', 'two', 'three', 'four', 'five', 'six'].map((title) => seed(title, '中文🙂', { topic: 'Design' }))
   const path = 'project/topics/design.md'
-  expect(documents()[0].count).toBe(3)
-  const fourth = seed('four', 'more', { topic: 'Design' })
-  expect(documents()[1].count).toBe(4)
-  db.prepare('DELETE FROM memories WHERE id=?').run(fourth)
+  expect(documents()[0].count).toBe(6)
+  const seventh = seed('seven', 'more', { topic: 'Design' })
+  expect(documents()[1].count).toBe(7)
+  db.prepare('DELETE FROM memories WHERE id=?').run(seventh)
   config.projection.inline_doc_max_bytes = 0
   const update = db.prepare('UPDATE memories SET content=? WHERE id=?')
   const body = '中文🙂'.repeat(260)

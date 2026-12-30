@@ -19,6 +19,7 @@ const INLINE_MAX_ENTRIES = 6
 const INLINE_MAX_BYTES = 4000
 const INLINE_MAX_LINES = 120
 const HINT_MAX_BYTES = 96
+const MAX_TITLE_HINTS = 5
 
 interface CoreMemory {
   id: string
@@ -464,12 +465,13 @@ function addTitleHints(rows: NavigationRow[], remainingBytes: number, purpose: D
     const doc = row.document
     if (!doc || doc.topology || (doc.local && purpose !== 'projection')) return []
     const candidates = titleCandidates(doc)
-    return candidates.length ? [{ row, base: row.line, candidates, shown: [] as string[], next: 0 }] : []
+    return candidates.length ? [{ row, base: row.line, candidates: candidates.slice(0, MAX_TITLE_HINTS),
+      total: candidates.length, shown: [] as string[], next: 0 }] : []
   })
   if (!pending.length) return remainingBytes
   type Hint = (typeof pending)[number]
   const format = (hint: Hint, label: string) => {
-    const omitted = hint.shown.length + 1 < hint.candidates.length && !label.endsWith('…') ? '…' : ''
+    const omitted = hint.shown.length + 1 < hint.total && !label.endsWith('…') ? '…' : ''
     return `${hint.base}：${[...hint.shown, label].join('、')}${omitted}`
   }
   const cost = (hint: Hint, line: string) => Buffer.byteLength(line) - Buffer.byteLength(hint.row.line)
@@ -553,13 +555,6 @@ function scopes(docs: DocumentGroup[], links: LinkedSource[]): Scope[] {
 }
 
 const linkedHeading = '## 引用项目（单向只读）'
-function documentLabel(doc: DocumentGroup) {
-  if (doc.local || doc.topology) return doc.title
-  const mixed = doc.entries.some(isGlobal) && doc.entries.some((entry) => !isGlobal(entry))
-  if (!mixed) return doc.title
-  return `全局与项目${doc.title === '工作偏好' ? '偏好' : doc.title}`
-}
-
 function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGroup>, concise = false) {
   const blocks: NavigationRow[] = [{ line: `# ${boundedLabel(name, 160)}` }]
   const entries: Entry[] = []
@@ -567,7 +562,7 @@ function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGrou
   for (const scope of sections) {
     const global = scope.heading === '## 全局'
     const inline = scope.docs.filter((doc) => selected.has(doc))
-    const external = scope.docs.filter((doc) => !selected.has(doc) && (global || !doc.entries.some(isGlobal) || doc.local))
+    const external = scope.docs.filter((doc) => !selected.has(doc))
     const reference = scope.heading.startsWith('### ')
     if (!inline.length && !external.length) continue
     if (reference && !linked) {
@@ -594,8 +589,9 @@ function indexLayout(name: string, sections: Scope[], selected: Set<DocumentGrou
         blocks.push({ line: '### 专题' })
         topics = true
       }
-      const label = concise && !doc.classify && !doc.entries.some(isGlobal) ? '' : ` — ${markdownLabel(documentLabel(doc))}`
-      blocks.push({ line: `- ${markdownCode(doc.path)}${label}`, document: doc })
+      const label = concise && !doc.classify ? '' : ` — ${markdownLabel(doc.title)}`
+      // A mixed file has one physical path but each scope advertises only its own entries.
+      blocks.push({ line: `- ${markdownCode(doc.path)}${label}`, document: { ...doc, entries: scope.entries(doc) } })
     }
   }
   return { blocks, entries }

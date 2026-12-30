@@ -3579,7 +3579,7 @@ async function settingsPage(route) {  const [settings, session, options] = await
   const projectionFields = [
     ['index_max_lines', '索引最大行数', 40, 500, '行', 200],
     ['index_max_bytes', '索引最大字节数', 2048, 32768, 'B', 12288],
-    ['inline_doc_max_entries', '单文档内联条数上限', 0, 20, '条', 3],
+    ['inline_doc_max_entries', '单文档内联条数上限', 0, 20, '条', 6],
     ['inline_doc_max_bytes', '单文档内联字节上限', 0, 8192, 'B', 3072],
   ]
   const projection = {}

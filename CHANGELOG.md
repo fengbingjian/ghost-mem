@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Mixed external documents now appear under both global and project headings with up to five title hints per scope. The default inline limit is six entries per document. Agents check project rules before workflows and reuse sufficient context without repeating searches.
+
 - Project indexes now show global defaults, project exceptions, groups, direct read-only links and local files in order. Short documents appear inline by priority and external paths include title keywords. Sync refreshes managed indexes even when memory revisions stay the same.
 - Hook injection queries only portable memories across all sources. Global and project guides and MCP initialization share six instructions in English and Chinese. Project guides add only project and group names. The guides now explain when to search locally, how to query past conversations, and when to save durable knowledge or temporary follow-ups. They distinguish user confirmation of a memory from authorization to perform a task.
 

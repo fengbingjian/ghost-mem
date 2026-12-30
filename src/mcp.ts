@@ -49,7 +49,7 @@ const definitions = {
   },
   memory_search: {
     description:
-      'Read .memory/index.md in full if present. Search .memory/ locally first by task keyword for project workflows, specialized tools or tool and permission issues. Read relevant documents. Global defaults yield to project exceptions. Use this tool when local results are missing or insufficient, for episodic memories, or directly in mcp-only repositories. For past conversations, specify layers: ["transcript"]. Use the linked scope for direct read-only project references. Filter core memories by category or topic. Core results include their logical document_path when projected.',
+      'Read .memory/index.md in full if present. Check applicable project preferences and conventions before workflows or specialized tools. Project exceptions override global defaults. If rules are unclear or you are blocked, search .memory/ locally first by task keyword and read the relevant entries in full. Skip repeated searches when the text already answers the question. Use this tool when local results are missing or insufficient, for episodic memories, or directly in mcp-only repositories. For past conversations, specify layers: ["transcript"]. Use the linked scope for direct read-only project references. Filter core memories by category or topic. Core results include their logical document_path when projected.',
     schema: z.strictObject({
       query: z.string(),
       cwd,
