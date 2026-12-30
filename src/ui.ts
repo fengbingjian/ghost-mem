@@ -137,11 +137,12 @@ function searchTest(db: DB, snap: ConfigSnapshot, machine: ReturnType<typeof loa
   const limit = Number(limitInput)
   if (!/^\d+$/.test(limitInput) || limit < 1 || limit > 100) throw new HttpError(400, 'limit must be an integer from 1 to 100')
   const query = input.get('query') ?? ''
-  const ftsQuery = buildFtsQuery(query.trim())
+  const match = input.get('match') ?? 'auto'
+  if (match !== 'auto' && match !== 'strict') throw new HttpError(400, 'match must be auto or strict')
 
   const start = performance.now()
-  const results: unknown[] = call(db, ctx, 'memory_search', {
-    query, layers, scopes: linkedFrom ? ['linked'] : scopes.length ? scopes : undefined, category: category ?? undefined,
+  const { results, ftsQuery } = call(db, ctx, 'memory_search_details', {
+    query, match, layers, scopes: linkedFrom ? ['linked'] : scopes.length ? scopes : undefined, category: category ?? undefined,
     linked_from_project_id: linkedFrom,
     topic: topic === null ? undefined : topic || null, compact, limit,
   }, human)
@@ -157,7 +158,7 @@ function searchTest(db: DB, snap: ConfigSnapshot, machine: ReturnType<typeof loa
       linkedProjects: linked.map(({ id, name }) => ({ id, name })), linkedProjectCount: linked.length,
       machine: { machine_id: machine.machine_id, label: machine.label },
     },
-    params: { layers, scopes: linkedFrom ? ['linked'] : scopes, linkedFromProjectId: linkedFrom, category, topic, compact, limit }, total: results.length, results,
+    params: { match, layers, scopes: linkedFrom ? ['linked'] : scopes, linkedFromProjectId: linkedFrom, category, topic, compact, limit }, total: results.length, results,
   }
 }
 

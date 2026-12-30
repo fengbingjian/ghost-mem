@@ -254,6 +254,7 @@ for (const action of ['list', 'search'])
     .option('--limit <number>', 'result count', Number, 10)
     .option('--layers <csv>')
     .option('--scopes <csv>')
+    .addOption(new Option('--match <mode>', 'auto can retry empty searches with partial keyword groups').choices(['auto', 'strict']))
     .option('--full')
     .action((...a) => {
       const o = a.at(-2)

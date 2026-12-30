@@ -503,6 +503,16 @@ test('search test matches live MCP recall and enforces project, status and machi
   expect(ids(await search({ topic: '__none__', scopes: 'project' }))).toEqual([localMemory])
   expect(ids(await search({ scopes: 'group,template' }))).toEqual([groupMemory, direct, inherited, globalTemplate].sort())
   expect((await search({ limit: '1' })).results).toEqual(data.results.slice(0, 1))
+  const partial = await search({ query: 'cx2 and absentword', category: 'pitfalls' })
+  expect(partial).toMatchObject({ ftsQuery: '"cx2" OR "absentword"', params: { match: 'auto' } })
+  expect(ids(partial)).toEqual([localMemory])
+  expect(await search({ query: 'cx2 and absentword', match: 'strict' })).toMatchObject({
+    ftsQuery: '"cx2" AND "and" AND "absentword"', total: 0,
+  })
+  expect(await search({ query: 'cx2 absentword' })).toMatchObject({ ftsQuery: '"cx2" AND "absentword"', total: 0 })
+  expect(await search({ query: '模拟器cx2 异常' })).toMatchObject({
+    ftsQuery: '("模拟 拟器" AND "cx2") OR "异常"', total: hits.length,
+  })
   expect(await search({ query: '…' })).toMatchObject({ ftsQuery: '', total: 0 })
   expect(await search({ query: '' })).toMatchObject({ ftsQuery: '', total: hits.length })
   const all = await search({ projectId: '', scopes: '' })
@@ -534,7 +544,7 @@ test('search test validates filters and reuses dashboard request security', asyn
   expect((await request(ui.port, 'GET', path, { ...proof, headers: { Origin: `http://127.0.0.1:${ui.port}` } })).status).toBe(200)
   expect((await api(a, 'POST', path)).status).toBe(405)
   expect((await api(a, 'GET', `${path}?projectId=${uuid()}`))).toMatchObject({ status: 404, json: { error: 'Project not found' } })
-  for (const param of ['layers=', 'layers=core,L4', 'layers=core,', 'scopes=project,', 'scopes=machine', 'category=', 'category=bogus', 'topic=a%2Fb', 'compact=', 'compact=0', 'limit=', 'limit=0', 'limit=101', 'limit=1.2', 'limit=1e1', 'limit=5x']) {
+  for (const param of ['layers=', 'layers=core,L4', 'layers=core,', 'scopes=project,', 'scopes=machine', 'category=', 'category=bogus', 'topic=a%2Fb', 'compact=', 'compact=0', 'match=', 'match=bogus', 'limit=', 'limit=0', 'limit=101', 'limit=1.2', 'limit=1e1', 'limit=5x']) {
     expect((await api(a, 'GET', `${path}?${param}`)).status, param).toBe(400)
   }
   expect((await api(a, 'GET', path)).json).toMatchObject({ query: '', mode: 'workspace_all', total: 0, results: [],

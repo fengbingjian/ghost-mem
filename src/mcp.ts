@@ -49,9 +49,10 @@ const definitions = {
   },
   memory_search: {
     description:
-      'Read .memory/index.md in full if present. Check applicable project preferences and conventions before workflows or specialized tools. Project exceptions override global defaults. If rules are unclear or you are blocked, search .memory/ locally first by task keyword and read the relevant entries in full. Skip repeated searches when the text already answers the question. Use this tool when local results are missing or insufficient, for episodic memories, or directly in mcp-only repositories. For past conversations, specify layers: ["transcript"]. Use the linked scope for direct read-only project references. Filter core memories by category or topic. Core results include their logical document_path when projected.',
+      'Read .memory/index.md in full if present. Check applicable project preferences and conventions before workflows or specialized tools. Project exceptions override global defaults. If rules are unclear or you are blocked, search .memory/ locally first by task keyword and read the relevant entries in full. Skip repeated searches when the text already answers the question. Use this tool when local results are missing or insufficient, for episodic memories, or directly in mcp-only repositories. For past conversations, specify layers: ["transcript"]. Use the linked scope for direct read-only project references. Search first requires all terms. On zero results, eligible queries retry with any keyword group. Separate CJK phrases with spaces. Short queries and technical identifiers can stay strict. Set match to strict to require all terms. Filter core memories by category or topic. Core results include their logical document_path when projected.',
     schema: z.strictObject({
       query: z.string(),
+      match: z.enum(['auto', 'strict']).optional().describe('Use strict to require every term. The default auto mode can retry empty searches with partial keyword groups.'),
       cwd,
       scopes: z.array(z.enum([...scope.options, 'template', 'linked'])).optional(),
       layers: z.array(z.enum(['core', 'episodic', 'transcript'])).optional(),

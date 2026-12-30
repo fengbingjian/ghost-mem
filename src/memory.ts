@@ -7,7 +7,7 @@ import { redact } from './security/redact.js'
 import { hash, now, uuid, fault } from './util.js'
 import { categoryIds, coreCategory, normalizeTopic, diagnoseTopic, type Category } from './taxonomy.js'
 import { projectedMemoryPaths } from './projection/render.js'
-import { buildFtsQuery, coreCategorySearchText, titleTokens, tokenizeForFtsIndex } from './search-text.js'
+import { buildFtsQuery, buildBroadenedFtsQuery, coreCategorySearchText, titleTokens, tokenizeForFtsIndex } from './search-text.js'
 import { assertImportReady } from './bundle/recovery.js'
 export { buildFtsQuery, tokenizeForFtsIndex } from './search-text.js'
 
@@ -718,13 +718,25 @@ function review(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
   })
 }
 
-function search(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+function searchWithDetails(db: DB, ctx: ScopeContext, args: Args, human: boolean) {
+  const query = (args.query ?? '').trim()
+  let ftsQuery = buildFtsQuery(query)
+  let results = search(db, ctx, args, human, ftsQuery)
+  if (!results.length && args.match !== 'strict' && ftsQuery.includes(' AND ')) {
+    const broader = buildBroadenedFtsQuery(query)
+    if (broader) {
+      ftsQuery = broader
+      results = search(db, ctx, args, human, ftsQuery)
+    }
+  }
+  return { results, ftsQuery }
+}
+
+function search(db: DB, ctx: ScopeContext, args: Args, human: boolean, match: string) {
   const category = args.category === undefined ? undefined : coreCategory(args.category)
   const topic = args.topic === undefined ? undefined : normalizeTopic(args.topic)
   const hasTaxonomyFilter = category !== undefined || topic !== undefined
-  const query = (args.query ?? '').trim()
-  const match = buildFtsQuery(query)
-  if (query && !match) return []
+  if (args.query?.trim() && !match) return []
   const layers = args.layers ?? ['core', 'episodic']
   const limit = args.limit ?? 10
   const compact = args.compact ?? true
@@ -958,8 +970,10 @@ function dispatch(
         policies,
       }
     }
+    case 'memory_search_details':
+      return searchWithDetails(db, ctx, args, human)
     case 'memory_search':
-      return search(db, ctx, args, human)
+      return searchWithDetails(db, ctx, args, human).results
     case 'memory_read':
       return read(db, ctx, args, human)
     case 'memory_save':

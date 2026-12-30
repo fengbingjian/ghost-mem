@@ -1479,13 +1479,14 @@ async function searchTestPage(route) {
   const layers = recallChecks('检索层级', recallLayers, ['core', 'episodic'], transcriptHint)
   const scopes = recallChecks('作用范围', recallScopes, [], h('p', { class: 'field-help', text: '全不选时搜索此视角允许的全部范围' }))
   const compact = select([['false', '完整正文'], ['true', 'MCP 摘要 (compact)']], 'false')
+  const match = select([['auto', '自动放宽'], ['strict', '全部词匹配']], 'auto')
   const linkedSource = select([['', '全部来源']], '')
   const sourceField = field('引用来源', linkedSource)
   const category = select([['', '全部分类'], ...dirs.categories.map(({ id, title }) => [id, title])], '')
   const topic = h('input', { type: 'text', placeholder: '留空不限，__none__ 匹配无领域专题' })
   const limit = h('input', { type: 'number', min: 1, max: 100, step: 1, required: true, value: '20' })
   const advanced = h('details', { class: 'recall-advanced' }, h('summary', { text: '高级条件' }),
-    h('div', { class: 'recall-advanced-fields' }, field('核心分类', category), field('领域专题（精确匹配）', topic), field('返回条数上限 (1-100)', limit), sourceField))
+    h('div', { class: 'recall-advanced-fields' }, field('关键词匹配', match), field('核心分类', category), field('领域专题（精确匹配）', topic), field('返回条数上限 (1-100)', limit), sourceField))
   const diagnostics = h('div', { class: 'recall-context', role: 'status' })
   const suggestions = h('div', { class: 'recall-suggestions', hidden: true })
   const output = h('section', { class: 'recall-output', 'aria-label': '测试结果' })
@@ -1520,6 +1521,7 @@ async function searchTestPage(route) {
     for (const [value] of recallLayers) layers.get(value).checked = value !== 'transcript'
     for (const [value] of recallScopes) scopes.get(value).checked = false
     compact.value = 'false'
+    match.value = 'auto'
     category.value = topic.value = linkedSource.value = ''
     limit.value = '20'
     advanced.open = false
@@ -1543,7 +1545,7 @@ async function searchTestPage(route) {
     try {
       const data = await api(query('/api/search-test', { projectId: project.value, query: text.value, layers: selectedLayers.join(','),
         scopes: scopes.selected().join(','), linkedFromProjectId: linkedSource.value,
-        category: category.value, topic: topic.value.trim(), compact: compact.value, limit: limit.value }))
+        match: match.value, category: category.value, topic: topic.value.trim(), compact: compact.value, limit: limit.value }))
       if (!current()) return
       const { context } = data
       diagnostics.replaceChildren(icon('shield'), h('strong', { text: `模拟视角：${context.project?.name || workspaceView}` }),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Eligible memory searches now retry empty results with keyword groups and BM25 ranking. The retry keeps CJK phrases together, filters common English function words and protects technical identifiers. Use `match: "strict"` in MCP or `--match strict` in the CLI to require every term. The Web search test shows the actual query.
+
 - Mixed external documents now appear under both global and project headings with up to five title hints per scope. The default inline limit is six entries per document. Agents check project rules before workflows and reuse sufficient context without repeating searches.
 
 - Project indexes now show global defaults, project exceptions, groups, direct read-only links and local files in order. Short documents appear inline by priority and external paths include title keywords. Sync refreshes managed indexes even when memory revisions stay the same.

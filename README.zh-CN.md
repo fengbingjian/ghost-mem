@@ -245,6 +245,7 @@ GhostMem 通过 stdio 暴露 6 个 MCP 工具：`memory_context`、`memory_searc
 
 无论项目是否已链接，`memory_context` 都在 `policies` 下返回 `allow_global_read` 和 `core_approval`。`memory_search` 支持按七个核心分类 ID 筛选。使用 `memory_update` 时传入记忆 ID 和要修订的字段，如 `category` 或 `topic`。
 
+- `memory_search` 和 `ghostmem search` 先匹配全部词。无结果时，符合条件的查询在相同筛选范围内按词组放宽，并按 BM25 排序。中文用空格或标点分组，连续汉字按顺序整体匹配。纯英文至少三个词，去掉常见功能词后仍需至少两个不同的组，且不能全是数字。显式 FTS 运算符、命令参数、绝对路径及可识别的版本号和错误码保持严格匹配。可通过 `match: "strict"` 或 `--match strict` 强制要求全部词命中。Web 搜索测试显示实际执行的 FTS 查询。
 - 检索历史对话时，在 `memory_search` 中传入 `layers: ["transcript"]`，再用 `memory_read` 传入 `session_id`（以及可选的 `turn_start` / `turn_end` 范围）读取去噪轮次。
 - MCP 连接授权边界严格按优先级判定：启动显式绑定（`--project UUID`、`--cwd PATH`、`GHOSTMEM_PROJECT`、`GHOSTMEM_CWD`）→ 客户端提供的 MCP roots → 可靠已绑定的启动目录 → 受限模式（仅允许诊断信息）。工具调用中传入的 `cwd` 只能在已授权边界内收敛，无法伪造目录越权访问其他项目。
 - `--allow-global-admin` 仅限可信的全局管理会话显式开启。

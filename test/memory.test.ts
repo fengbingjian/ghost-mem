@@ -442,6 +442,34 @@ describe('GhostMem MCP memory boundary', () => {
     }
   })
 
+  it('broadens only empty natural language searches within the authorized scope', async () => {
+    const { client } = await connect(setup.home, setup.a)
+    const own = setup.add(setup.a, 'Release', '部署前检查版本', '--category', 'operations')
+    setup.add(setup.b, 'Other', '部署前检查版本和授权', '--category', 'operations')
+    const query = '部署 授权'
+    const results = await value(client, 'memory_search', { query, category: 'operations' })
+    expect(results.map(({ id }: { id: string }) => id)).toEqual([own.id])
+    expect(await value(client, 'memory_search', { query, category: 'pitfalls' })).toEqual([])
+    expect(await value(client, 'memory_search', { query, match: 'strict' })).toEqual([])
+    expect(cli(setup.a, setup.env, 'search', query, '--match', 'strict')).toEqual([])
+    expect(cli(setup.a, setup.env, 'search', query)).toMatchObject([{ id: own.id }])
+    const exact = setup.add(setup.a, 'Approval', '部署需要授权', '--category', 'operations')
+    expect(await value(client, 'memory_search', { query })).toMatchObject([{ id: exact.id }])
+    for (const query of ['部署 --force', '部署 1.2.3', '部署 /tmp/run', '部署 检查 v1.2.3', '部署 检查 E1234',
+      '部署 检查 /tmp/run', '部署 检查 HTTP 404', '部署 检查 --force', '部署 检查 TS2322',
+      '部署授权流程', '部署授权 部署授权', 'Release missing', 'Release AND missing words']) {
+      expect(await value(client, 'memory_search', { query }), query).toEqual([])
+    }
+    for (const query of ['Release on 2024-05-01', 'Release at 10:30', 'Release after 3.5 hours', 'Release and/or review']) {
+      expect(await value(client, 'memory_search', { query }), query).toMatchObject([{ id: own.id }])
+    }
+    const phrase = setup.add(setup.a, 'Phrase', '部署流程', '--category', 'operations')
+    setup.add(setup.a, 'Fragments', '部署后检查，流程完成', '--category', 'operations')
+    expect(await value(client, 'memory_search', { query: '部署流程 授权管理' })).toHaveLength(1)
+    expect(await value(client, 'memory_search', { query: '部署流程 授权管理' })).toMatchObject([{ id: phrase.id }])
+    expect((await invoke(client, 'memory_search', { query, match: 'invalid' })).isError).toBe(true)
+  })
+
   it('A19 redacts persisted secrets and keeps fenced, multilingual FTS results parseable as JSON', async () => {
     const { client } = await connect(setup.home, setup.a)
     const secretKey = 'sk-ghostmemFixtureTestValue'

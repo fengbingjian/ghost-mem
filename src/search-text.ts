@@ -40,6 +40,41 @@ export function buildFtsQuery(query: string): string {
   return [...unique].map((token) => `"${token}"`).join(' AND ')
 }
 
+const commonWords = new Set([
+  'a', 'an', 'the', 'and', 'or', 'to', 'for', 'in', 'on', 'at', 'from', 'of', 'with', 'by',
+  'is', 'are', 'was', 'were', 'be', 'it', 'that', 'this', 'these', 'those', 'my', 'our', 'your',
+  'their', 'its', 'me', 'i', 'we', 'you', 'they', 'them', 'he', 'she', 'his', 'her', 'have', 'had',
+  'has', 'do', 'did', 'does', 'will', 'would', 'can', 'could', 'should', 'please', 'as', 'if',
+  'when', 'what', 'where', 'why', 'how', 'which', 'who', 'about', 'into', 'over', 'before', 'after', 'per', 'each',
+])
+
+function requiresStrictMatch(query: string) {
+  return /[\^*]|\b(?:AND|OR|NOT|NEAR)\b|(?:^|\s)--\S/u.test(query)
+    || /(?:^|[\s`"'（(：:])(?:[.~]?\/|[a-z]:[\\/]|\\\\)\S/iu.test(query)
+    || /(?:^|[^a-z0-9])(?:v\d+\.\d+|\d+\.\d+\.\d+|e\d{2,}|ts\d{3,}|err_\w+|0x[0-9a-f]+|http\s+[45]\d\d)(?![a-z0-9])/iu.test(query)
+    || /(?:错误码|状态码|error|status)\s*[:：]?\s*[45]\d\d\b/iu.test(query)
+}
+
+export function buildBroadenedFtsQuery(query: string): string | null {
+  const normalized = query.normalize('NFC')
+  if (requiresStrictMatch(normalized)) return null
+  const groups = normalized.match(words) ?? []
+  if (groups.length < (cjkRun.test(normalized) ? 2 : 3)) return null
+  if (normalized.split(/\s+/u).length <= 2 && /[`"()[\]{}\\/=_-]|\S\.\S|(?:^|\s)\d+(?:\s|$)/u.test(normalized)) return null
+
+  const clauses = new Set<string>()
+  let hasText = false
+  for (const group of groups) {
+    const key = group.toLowerCase()
+    if (commonWords.has(key)) continue
+    if (/\p{L}/u.test(key)) hasText = true
+    // The index appends single characters after each CJK run, so a phrase cannot span runs.
+    const parts = key.split(cjkRun).filter(Boolean).map((part) => `"${tokens(part, false).join(' ')}"`)
+    clauses.add(parts.length === 1 ? parts[0] : `(${parts.join(' AND ')})`)
+  }
+  return hasText && clauses.size >= 2 ? [...clauses].join(' OR ') : null
+}
+
 export function coreCategorySearchText(raw: string): string {
   const category = coreCategory(raw)
   if (category === 'operations') {
