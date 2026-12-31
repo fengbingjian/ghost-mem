@@ -96,7 +96,7 @@ export function apply(ctx) {
       const [llm, mcp] = loaded
       createUserMessage = llm.createUserMessage
       const fiber = agent.ctx.plugin(mcp, {
-        serverName: 'ghostmem', transport: 'stdio', command: node, startupTimeoutMs: 1500,
+        serverName: 'ghostmem', transport: 'stdio', command: node, startupTimeoutMs: 5000,
         failOnStartupError: true, args: [cli, 'mcp', '--cwd', root],
       })
       mounts.set(agent, fiber)
