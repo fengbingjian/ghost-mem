@@ -301,7 +301,14 @@ test.each(['desktop', 'web'])('DeepSeek Harness %s keeps user YAML and rolls bac
   expect(result.files).toEqual([patch, plugin])
   expect(readFileSync(patch, 'utf8').startsWith(original)).toBe(true)
   expect(spawnSync(process.execPath, ['--check', plugin]).status).toBe(0)
+  // DSH reformats the patch on save.
+  const formatted = readFileSync(patch, 'utf8').replace('# <<< GhostMem <<<', '\n# <<< GhostMem <<<')
+  write(patch, formatted)
+  vi.stubEnv('DSH_HOME', env.DSH_HOME)
+  vi.stubEnv('GHOSTMEM_DSH_PROFILE', profile)
+  expect(detectClients().find(agent => agent.id === 'deepseek-harness')).toMatchObject({ mcpInstalled: true, hooksInstalled: true })
   expect(JSON.parse(init(flags).stdout).files).toEqual([])
+  expect(readFileSync(patch, 'utf8')).toBe(formatted)
   env.GHOSTMEM_DSH_PROFILE = profile === 'web' ? 'desktop' : 'web'
   init(['--rollback', result.backupId])
   expect(existsSync(plugin)).toBe(false)

@@ -150,6 +150,16 @@ const dshId = 'ghostmem-runtime'
 const dshRow = { insert: [{ id: dshId, name: './ghostmem.mjs' }] }
 export const dshBlock = '# >>> GhostMem >>>\n- insert:\n    - id: ghostmem-runtime\n      name: ./ghostmem.mjs\n# <<< GhostMem <<<\n'
 
+// Cordis rewrites the patch on save, including blank lines before the closing comment.
+function managedDshBlock(raw: string, rows: unknown[]) {
+  const block = raw.match(/^# >>> GhostMem >>>\r?\n([\s\S]*?)^# <<< GhostMem <<<[ \t]*(?:\r?\n|$)/m)
+  if (!block || block[1].includes('#')) return
+  const parsed = parseDocument(block[1])
+  if (parsed.errors.length || JSON.stringify(parsed.toJS()) !== JSON.stringify([dshRow])) return
+  if (rows.filter(row => JSON.stringify(row) === JSON.stringify(dshRow)).length !== 1) return
+  return block[0]
+}
+
 export function dshPatch(path: string, uninstall: boolean, warn: (message: string) => void): FileChange | undefined {
   const before = readClientFile(path)
   const raw = before?.data.toString('utf8') ?? ''
@@ -157,10 +167,10 @@ export function dshPatch(path: string, uninstall: boolean, warn: (message: strin
   if (doc.errors.length || (!isSeq(doc.contents) && doc.toJS() !== null)) throw Error('Expected a DSH patch sequence')
   const rows = doc.toJS() as Array<{ id?: string; name?: string; config?: { serverName?: string; servers?: { ghostmem?: unknown } }; insert?: unknown[] }> | null
   const entries = rows ?? []
-  const owned = raw.includes(dshBlock) && entries.some((row: unknown) => JSON.stringify(row) === JSON.stringify(dshRow))
+  const owned = managedDshBlock(raw, entries)
   if (owned) {
     if (!uninstall) return
-    const rest = raw.replace(dshBlock, '')
+    const rest = raw.replace(owned, '')
     return { path, before, after: Buffer.from(rest || '[]\n') }
   }
   if (uninstall) return
@@ -183,8 +193,8 @@ export function dshPatch(path: string, uninstall: boolean, warn: (message: strin
 export function dshInstalled(path: string) {
   try {
     const raw = readClientFile(path)?.data.toString('utf8')
-    if (!raw?.includes(dshBlock)) return false
+    if (!raw?.includes('# >>> GhostMem >>>')) return false
     const doc = parseDocument(raw)
-    return !doc.errors.length && isSeq(doc.contents) && doc.toJS().some((row: unknown) => JSON.stringify(row) === JSON.stringify(dshRow))
+    return !doc.errors.length && isSeq(doc.contents) && !!managedDshBlock(raw, doc.toJS())
   } catch { return false }
 }
