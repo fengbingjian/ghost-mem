@@ -198,7 +198,8 @@ test('one through six core memories share a single index; the seventh splits and
   expect(f.build(cwd, id)).toMatchObject([{ path: 'index.md', title: '核心记忆', count: 6, entries: expect.arrayContaining(rows.map(({ id, content }) => expect.objectContaining({ id, content }))) }])
   expect(f.db((db) => projectedMemoryPaths(db, ctx, machineA))).toEqual(new Map(rows.map(({ id }) => [id, 'index.md'])))
   const injected = f.run(cwd, ['inject']).stdout
-  expect(injected).toContain('`.memory/index.md`')
+  expect(injected).not.toContain('`.memory/index.md`')
+  for (const row of rows) expect(injected).toContain(row.content)
   expect(injected).not.toContain('project/preferences.md')
   await f.withMcp(cwd, async (client) => {
     const search = () => mcp(client, 'memory_search', { query: 'Compact preferences', limit: 1 })

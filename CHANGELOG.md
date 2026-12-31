@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Startup context now applies relevant project rules within the current authorization and prompts for further reading only when portable entries are omitted.
+
 - Startup hooks and local plugins now include complete portable core memory bodies within the existing output budget. Added DeepSeek Harness with per-agent MCP isolation. Re-run setup for connected clients to install the new adapters.
 
 - Global defaults now take priority in the index. Overflow and machine-local global entries use separate `global/` and `local/global.md` paths. Run `ghostmem sync` to refresh existing projections.

@@ -18,7 +18,7 @@ const instructions: Record<InstructionLanguage, readonly string[]> = {
   en: [
     "## GhostMem memory",
     "",
-    "- `.memory/` is a read-only view of core memories. Before work, read `.memory/index.md` in full if present, including the text and document paths. Project exceptions override global defaults. Machine-specific notes apply only on this machine.",
+    "- `.memory/` is a read-only view of core memories. If startup context is missing or incomplete, read `.memory/index.md` in full if present, including the text and document paths. Project exceptions override global defaults. Machine-specific notes apply only on this machine.",
     "- Core categories: preferences `preferences`, conventions `conventions`, procedures and script/tool paths `operations`, pitfalls and troubleshooting `pitfalls`, project overview `overview`, architecture decisions `architecture`, interface contracts `contracts`.",
     "- Use what you have read if it suffices. Before following a project workflow or using a specialized tool, check applicable project preferences and conventions. Project exceptions take precedence. If rules are unclear or you are blocked, search `.memory/` by task keywords and read the relevant entries in full. Use GhostMem MCP `memory_search` when local results are missing or insufficient, or directly in `mcp-only` projects. Use `match: \"task\"` with the request. If a detail is missing, search for it with the known entity and refine the keywords if needed. For past conversations, specify `layers: [\"transcript\"]`.",
     "- Proactively and faithfully capture user corrections, lasting preferences, decisions, workflows, and pitfalls. Use `core` for durable knowledge and `episodic` for temporary follow-ups. Search first to avoid duplicates. Revise existing entries with `memory_update` and add new ones with `memory_save`. Before finishing a non-trivial task, check applicable preferences and project exceptions against the current request and authorization. Stay silent or note updates in one line.",
@@ -28,7 +28,7 @@ const instructions: Record<InstructionLanguage, readonly string[]> = {
   zh: [
     "## GhostMem 记忆",
     "",
-    "- `.memory/` 是核心记忆的只读视图。开工前完整阅读 `.memory/index.md`（若存在），留意正文和文档路径。全局为默认，项目特例优先。本机记录仅适用于当前机器。",
+    "- `.memory/` 是核心记忆的只读视图。启动时未收到记忆或内容不完整时，开工前完整阅读 `.memory/index.md`（若存在），留意正文和文档路径。全局为默认，项目特例优先。本机记录仅适用于当前机器。",
     "- 核心分类：偏好 `preferences`、规范 `conventions`、操作流程与脚本/工具路径 `operations`、踩坑与排查 `pitfalls`、项目概览 `overview`、架构决策 `architecture`、接口契约 `contracts`。",
     "- 已读内容足够时直接使用，无需重复检索。执行项目流程或使用专用工具前，先确认相关项目偏好和规范，项目特例优先。规则不明确或遇阻时，按任务关键词搜索 `.memory/`，阅读相关条目正文。本地信息不足时用 GhostMem MCP `memory_search`，`mcp-only` 项目直接用它。按任务召回时用 `match: \"task\"` 配合任务原文。缺少信息时，用已知对象和缺失项的关键词补查，仍未找到就换用更具体的关键词。查历史对话时指定 `layers: [\"transcript\"]`。",
     "- 主动、忠实记录用户纠正、长期偏好、决策、流程和踩坑。长期知识用 `core`，临时跟进用 `episodic`。先搜防重，已有条目用 `memory_update` 修订，新增用 `memory_save`。非平凡任务结束前，结合本次请求和授权核对适用的偏好与项目特例。静默或一行说明。",

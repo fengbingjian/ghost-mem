@@ -89,7 +89,7 @@ test('A44 template references update live for all owners with isolated MCP and p
         expect(existsSync(groupDoc(cwd))).toBe(false)
       }
       expect(readFileSync(localEmbedded, 'utf8')).toContain('Local template detail')
-      expect(f.text(cwd, 'inject')).toContain('.memory/index.md')
+      expect(f.text(cwd, 'inject')).toContain('Shared revised content')
       expect(f.cli(cwd, 'search', 'RevisionAnchor')).toMatchObject([{ id: revision.id }])
       expect(await mcpCall(clients[i], 'memory_search', { query: 'RevisionAnchor', scopes: ['template'] })).toMatchObject([{ id: revision.id }])
       expect(await mcpCall(clients[i], 'memory_read', { ids: [revision.id] })).toMatchObject([{ id: revision.id, scope_type: 'template' }])

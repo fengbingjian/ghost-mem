@@ -505,6 +505,20 @@ test('revocation removes managed linked files even when an index edit blocks pub
   expect(status()).toBe('conflict')
 })
 
+test('startup context only points back to the index when portable bodies are missing', () => {
+  const inject = (maxBytes = 5700) => renderIndex(db, context(), machine, { maxBytes, directory: '.notes' })
+  expect(inject()).toBe('# Current\n')
+  seed('Rule', 'Check approval before deployment.', { category: 'conventions' })
+  const complete = inject()
+  expect(complete).toBe(documents()[0].content)
+  expect(inject(Buffer.byteLength(complete))).toBe(complete)
+  expect(complete).not.toContain('memory_search')
+  seed('Large', 'x'.repeat(6000), { category: 'operations' })
+  expect(inject()).toContain('`.notes/index.md`')
+  expect(inject()).toContain('Check approval before deployment.')
+  expect(inject()).not.toContain('x'.repeat(100))
+})
+
 test('Hook output is bounded after escaping, portable and independent of disk limits', () => {
   set('index_max_lines', 500)
   set('index_max_bytes', 32768)

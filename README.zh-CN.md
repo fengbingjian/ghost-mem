@@ -127,7 +127,7 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 搜索、预览和草稿预测共用同一份规划。内联条目的路径为 `index.md`。独立文档显示路径、可读名称及每个作用域最多五个标题提示。`projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）限制索引大小。预算紧张时先缩减关键词，省略路径时明确提示。工作区导入沿用目标机器的策略。
 
-`ghostmem inject` 从数据库实时读取已生效的便携核心记忆。启动时优先选取当前项目的偏好和规范，再按授权补充全局默认值、分组和模板。每条正文完整保留，超出预算的条目可通过索引或 `memory_search` 补查。直接引用项目只展示导航信息。启动注入跳过 `mcp-only` 绑定，手动运行时显示 MCP 提示。安全围栏和提示合计最多 120 行、5700 B，查询预算为 300 ms。
+`ghostmem inject` 从数据库实时读取已生效的便携核心记忆。启动时优先选取当前项目的偏好和规范，再按授权补充全局默认值、分组和模板。每条正文完整保留，仅在有便携条目未展开时提示通过索引或 `memory_search` 补查。直接引用项目只展示导航信息。启动注入跳过 `mcp-only` 绑定，手动运行时显示 MCP 提示。安全围栏和提示合计最多 120 行、5700 B，查询预算为 300 ms。
 
 Claude Code 在 `UserPromptSubmit` 时按当前请求召回最多两条项目规范和两条操作经验。已有安装可重新执行 `ghostmem init --agents claude` 注册。该 Hook 仅在本地读取请求，查询当前项目已生效的便携核心记忆，跳过超长条目和 `mcp-only` 绑定，沿用现有 Hook 开关。需要补查或读取历史对话时使用 MCP。
 
@@ -197,7 +197,7 @@ ghostmem template detach frontend --project payments
 
 运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
 
-1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 先读 `.memory/index.md`，执行项目流程前确认相关偏好和规范，已读信息足够时无需重复检索，本地结果不足或项目为 `mcp-only` 时用 `memory_search`，查历史对话时指定 `layers: ["transcript"]`，所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
+1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：启动记忆缺失或不完整时，Agent 先读 `.memory/index.md`，执行项目流程前确认相关偏好和规范，已读信息足够时无需重复检索，本地结果不足或项目为 `mcp-only` 时用 `memory_search`，查历史对话时指定 `layers: ["transcript"]`，所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
 CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 11 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
@@ -299,7 +299,7 @@ ghostmem archive MEMORY_ID
 - `ghostmem backup [directory]` 创建完整同机备份，包含 `memory.db` 在线快照、`config.yaml`、`machine.json` 和 `manifest.json`（`version: 1`）。请妥善保管，待处理的 inbox 事件不在备份范围内。
 - `ghostmem export --all` 将工作区便携包写入标准输出。指定新文件名即可保存到磁盘。
 
-**安全说明**：GhostMem 是本地单用户工具。同一操作系统用户下的恶意进程仍可直接读取 `~/.ghostmem/memory.db` 或修改文件权限；`.memory/` 的 `0444` 只读权限用于防误改，并非操作系统级强制隔离。敏感信息脱敏为尽力而为机制，请避免主动导入明文凭据。防注入围栏用于向模型标注不可信参考数据。SQLite `WAL + synchronous=NORMAL` 可可靠抵御进程崩溃，但突发断电可能回滚最近尚未 checkpoint 的事务。
+**安全说明**：GhostMem 是本地单用户工具。同一操作系统用户下的恶意进程仍可直接读取 `~/.ghostmem/memory.db` 或修改文件权限；`.memory/` 的 `0444` 只读权限用于防误改，并非操作系统级强制隔离。敏感信息脱敏为尽力而为机制，请避免主动导入明文凭据。围栏标明记忆内容的边界。Agent 在本次授权范围内应用相关规则和偏好。SQLite `WAL + synchronous=NORMAL` 可可靠抵御进程崩溃，但突发断电可能回滚最近尚未 checkpoint 的事务。
 
 ## 本机记忆（`locality: portable | machine`）
 

@@ -768,10 +768,8 @@ export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, op
   const maxLines = Math.min(120, indexLimit(options.maxLines, 120))
   const maxBytes = Math.min(5700, indexLimit(options.maxBytes, 5700))
   const fits = (lines: string[]) => lines.length <= maxLines && markdownBytes(lines) <= maxBytes
-  const indexPath = markdownCode((options.directory ?? '.memory') + '/index.md')
-  const lines = ['# ' + boundedLabel(ctx.project.name, 160), '', mcpOnly
-    ? 'MCP-only 模式：请通过 MCP 工具读写与检索记忆。'
-    : 'GhostMem · 其余内容请查阅 ' + indexPath + ' 或使用 memory_search。']
+  const lines = ['# ' + boundedLabel(ctx.project.name, 160)]
+  if (mcpOnly) lines.push('', 'MCP-only 模式：请通过 MCP 工具读写与检索记忆。')
   if (!fits(lines)) return ''
   const sections = scopes(docs, sources).filter(scope => scope.docs.length)
   // Pick whole entries in priority order, then present them in index order.
@@ -796,6 +794,16 @@ export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, op
   for (const scope of priority.slice(0, 2)) collect(scope, true)
   for (const scope of priority) collect(scope, false)
   loadContents(db, candidates)
+  // Reuse the index layout when every portable body fits. Linked projects stay navigation-only.
+  if (!mcpOnly && docs.every(doc => eligible.has(doc)) && candidates.length === docs.reduce((n, doc) => n + doc.entries.length, 0)) {
+    const complete = markdownIndex(indexLayout(ctx.project.name, sections, eligible).blocks)
+    if (lineCount(complete) <= maxLines && Buffer.byteLength(complete) <= maxBytes) return complete
+  }
+  if (!mcpOnly) {
+    const indexPath = markdownCode((options.directory ?? '.memory') + '/index.md')
+    lines.push('', 'GhostMem · 如需补查未展开的内容，请查看 ' + indexPath + ' 或使用 memory_search。')
+    if (!fits(lines)) return ''
+  }
   const selected = new Set<RoutedEntry>()
   const bodySections = sections.map(scope => ({ ...scope, docs: scope.docs.filter(doc => eligible.has(doc)) }))
   const render = () => {
