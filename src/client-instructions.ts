@@ -41,8 +41,13 @@ function instructionBody(directory = '.memory', language: InstructionLanguage = 
   return instructions[language].map((line) => line.replaceAll('.memory/', () => directory + '/'))
 }
 
+const globalGuide: Record<InstructionLanguage, string> = {
+  en: 'Check the injected GhostMem context first. Apply relevant preferences and project rules within the current request and authorization. Project exceptions override global defaults. If the context suffices, use it directly. For missing details, check `.memory/index.md` or use `memory_search`. Keep `.memory/` read-only. Save or revise memories through GhostMem MCP with `memory_save` or `memory_update`. Only the user may archive or delete memories.',
+  zh: '开工时先看已注入的 GhostMem 记忆。按本次请求和用户授权应用相关偏好和项目规范，项目特例优先于全局默认值。信息足够时直接使用，缺少相关内容时查阅 `.memory/index.md` 或使用 `memory_search`。`.memory/` 只读，新增或修订记忆请通过 GhostMem MCP 使用 `memory_save` 或 `memory_update`。归档和删除由用户操作。',
+}
+
 export function instructionSnippetFor(language: InstructionLanguage = 'en') {
-  return [markerStart, ...instructionBody('.memory', language), markerEnd, ''].join('\n')
+  return [markerStart, instructions[language][0], '', globalGuide[language], markerEnd, ''].join('\n')
 }
 export function mcpInstructionsFor(language: InstructionLanguage = 'en') {
   return instructionBody('.memory', language).slice(2).map((line) => line.slice(2).replaceAll('`', '')).join(' ')

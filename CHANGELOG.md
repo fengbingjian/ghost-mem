@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shortened user-level Agent instructions to one paragraph. Project guides and MCP initialization retain the six detailed instructions.
+
 - Startup context now applies relevant project rules within the current authorization and prompts for further reading only when portable entries are omitted.
 
 - Startup hooks and local plugins now include complete portable core memory bodies within the existing output budget. Added DeepSeek Harness with per-agent MCP isolation. Re-run setup for connected clients to install the new adapters.

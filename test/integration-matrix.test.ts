@@ -644,7 +644,7 @@ test(
         const content = bytes.toString('utf8')
         expect(content).toContain(marker)
         expect(content).toContain('.memory/index.md')
-        expect(content).toContain('by task keywords and read the relevant entries in full')
+        expect(content).toContain('Check the injected GhostMem context first')
         expect(content).not.toMatch(/(?:overview|architecture|conventions|operations|contracts|pitfalls|preferences)\.md/)
         expect(content).toContain('memory_update')
         if (originalInstructionBytes)
