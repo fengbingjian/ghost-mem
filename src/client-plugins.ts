@@ -138,7 +138,7 @@ function recall(cwd, signal) {
   if (!valid(cwd) || signal?.aborted) return Promise.resolve('')
   return new Promise(resolve => {
     execFile(node, [cli, 'inject', '--source', '${agent}', '--cwd', cwd],
-      { cwd, signal, timeout: 1000, maxBuffer: 16384, encoding: 'utf8' }, (error, text) => resolve(error ? '' : text))
+      { cwd, signal, timeout: ${agent === 'deepseek-harness' ? 5000 : 1000}, maxBuffer: 16384, encoding: 'utf8' }, (error, text) => resolve(error ? '' : text))
   }).catch(() => '')
 }
 ${agent === 'deepseek-harness' ? '' : 'const inject = recall\n'}${adapters[agent]}`

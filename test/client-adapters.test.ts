@@ -301,6 +301,7 @@ test.each(['desktop', 'web'])('DeepSeek Harness %s keeps user YAML and rolls bac
   expect(result.files).toEqual([patch, plugin])
   expect(readFileSync(patch, 'utf8').startsWith(original)).toBe(true)
   expect(spawnSync(process.execPath, ['--check', plugin]).status).toBe(0)
+  expect(readFileSync(plugin, 'utf8')).toContain('timeout: 5000')
   // DSH reformats the patch on save.
   const formatted = readFileSync(patch, 'utf8').replace('# <<< GhostMem <<<', '\n# <<< GhostMem <<<')
   write(patch, formatted)

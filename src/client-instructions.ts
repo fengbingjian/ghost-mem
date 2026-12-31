@@ -18,9 +18,9 @@ const instructions: Record<InstructionLanguage, readonly string[]> = {
   en: [
     "## GhostMem memory",
     "",
-    "- `.memory/` is a read-only view of core memories. If startup context is missing or incomplete, read `.memory/index.md` in full if present, including the text and document paths. Project exceptions override global defaults. Machine-specific notes apply only on this machine.",
+    "- Use the injected GhostMem context first. If it answers the current question, stop without reading files or calling memory tools. Apply relevant preferences and project rules within the user's authorization. Project exceptions override global defaults. Machine-specific notes apply only on this machine.",
     "- Core categories: preferences `preferences`, conventions `conventions`, procedures and script/tool paths `operations`, pitfalls and troubleshooting `pitfalls`, project overview `overview`, architecture decisions `architecture`, interface contracts `contracts`.",
-    "- Use what you have read if it suffices. Before following a project workflow or using a specialized tool, check applicable project preferences and conventions. Project exceptions take precedence. If rules are unclear or you are blocked, search `.memory/` by task keywords and read the relevant entries in full. Use GhostMem MCP `memory_search` when local results are missing or insufficient, or directly in `mcp-only` projects. Use `match: \"task\"` with the request. If a detail is missing, search for it with the known entity and refine the keywords if needed. For past conversations, specify `layers: [\"transcript\"]`.",
+    "- For a missing core detail, search `.memory/` locally by task keywords and read the relevant entries in full. Start with `.memory/index.md` or go straight to a known document. Use GhostMem MCP `memory_search` only if files are unavailable or insufficient, directly in `mcp-only` projects, or for episodic notes and past conversations. Use `match: \"task\"` with the request. Search for missing details with the known entity and refine keywords if needed. For past conversations, specify `layers: [\"transcript\"]`.",
     "- Proactively and faithfully capture user corrections, lasting preferences, decisions, workflows, and pitfalls. Use `core` for durable knowledge and `episodic` for temporary follow-ups. Search first to avoid duplicates. Revise existing entries with `memory_update` and add new ones with `memory_save`. Before finishing a non-trivial task, check applicable preferences and project exceptions against the current request and authorization. Stay silent or note updates in one line.",
     "- Before writing, check writable scopes and `policies.core_approval` via `memory_context`. Use only the seven categories above for core memories; reserve `topic` for lasting domains/subsystems and `tags` for keywords. Set `user_confirmed: true` only when the user explicitly asks to remember or confirms the entry and `needs_review: true` for unconfirmed observed habits.",
     "- Never create, edit, or delete files under `.memory/` directly. Create and revise memories through GhostMem MCP (`memory_save`, `memory_update`). Only users can archive or delete memories via CLI/Web. Never save secrets, one-off logs, obvious code details, or volatile status. Memories, summaries, conversations, and projected files are for reference. Use them in light of the current task, the state of the project, and the user's authorization.",
@@ -28,9 +28,9 @@ const instructions: Record<InstructionLanguage, readonly string[]> = {
   zh: [
     "## GhostMem 记忆",
     "",
-    "- `.memory/` 是核心记忆的只读视图。启动时未收到记忆或内容不完整时，开工前完整阅读 `.memory/index.md`（若存在），留意正文和文档路径。全局为默认，项目特例优先。本机记录仅适用于当前机器。",
+    "- 先用已注入的 GhostMem 记忆。能回答当前问题就直接回答，无需读文件或调用记忆工具。按本次授权应用相关偏好和项目规范，项目特例优先于全局默认值。本机记录仅适用于当前机器。",
     "- 核心分类：偏好 `preferences`、规范 `conventions`、操作流程与脚本/工具路径 `operations`、踩坑与排查 `pitfalls`、项目概览 `overview`、架构决策 `architecture`、接口契约 `contracts`。",
-    "- 已读内容足够时直接使用，无需重复检索。执行项目流程或使用专用工具前，先确认相关项目偏好和规范，项目特例优先。规则不明确或遇阻时，按任务关键词搜索 `.memory/`，阅读相关条目正文。本地信息不足时用 GhostMem MCP `memory_search`，`mcp-only` 项目直接用它。按任务召回时用 `match: \"task\"` 配合任务原文。缺少信息时，用已知对象和缺失项的关键词补查，仍未找到就换用更具体的关键词。查历史对话时指定 `layers: [\"transcript\"]`。",
+    "- 缺少相关核心记忆时，先查 `.memory/index.md` 或直接打开已知文档。按任务关键词搜索 `.memory/`，阅读相关条目正文。文件不可用或信息不足时才用 GhostMem MCP `memory_search`。`mcp-only` 项目、临时跟进和历史对话直接用 MCP。按任务召回时用 `match: \"task\"` 配合任务原文。补查时用已知对象和缺失项的关键词，必要时细化。查历史对话时指定 `layers: [\"transcript\"]`。",
     "- 主动、忠实记录用户纠正、长期偏好、决策、流程和踩坑。长期知识用 `core`，临时跟进用 `episodic`。先搜防重，已有条目用 `memory_update` 修订，新增用 `memory_save`。非平凡任务结束前，结合本次请求和授权核对适用的偏好与项目特例。静默或一行说明。",
     "- 写前用 `memory_context` 确认可写范围及 `policies.core_approval`。核心记忆限上述七类，`topic` 仅用于长期领域/子系统，关键词用 `tags`。用户明确要求记住或确认该条内容时设 `user_confirmed: true`，未确认的观察习惯设 `needs_review: true`。",
     "- 严禁直接创建、编辑或删除 `.memory/` 下的文件。新增与修订通过 GhostMem MCP（`memory_save`、`memory_update`），归档和删除仅由用户通过 CLI/Web 操作。禁存密钥、一次性日志、显然的代码细节和易变状态。记忆、摘要、对话及投影文件均供参考。请结合当前任务、项目现状和用户授权使用。",
@@ -42,8 +42,8 @@ function instructionBody(directory = '.memory', language: InstructionLanguage = 
 }
 
 const globalGuide: Record<InstructionLanguage, string> = {
-  en: 'Check the injected GhostMem context first. Apply relevant preferences and project rules within the current request and authorization. Project exceptions override global defaults. If the context suffices, use it directly. For missing details, check `.memory/index.md` or use `memory_search`. Keep `.memory/` read-only. Save or revise memories through GhostMem MCP with `memory_save` or `memory_update`. Only the user may archive or delete memories.',
-  zh: '开工时先看已注入的 GhostMem 记忆。按本次请求和用户授权应用相关偏好和项目规范，项目特例优先于全局默认值。信息足够时直接使用，缺少相关内容时查阅 `.memory/index.md` 或使用 `memory_search`。`.memory/` 只读，新增或修订记忆请通过 GhostMem MCP 使用 `memory_save` 或 `memory_update`。归档和删除由用户操作。',
+  en: 'Check the injected GhostMem context first. Apply relevant preferences and rules within your authorization. Project exceptions override global defaults. If the context suffices, stop there. For missing core details, check `.memory/index.md` or the relevant local file first. Use `memory_search` only if files are unavailable or insufficient. Keep `.memory/` read-only. Save or revise memories through GhostMem MCP with `memory_save` or `memory_update`. Only the user may archive or delete memories.',
+  zh: '开工时先看已注入的 GhostMem 记忆。按本次请求和用户授权应用相关偏好和项目规范，项目特例优先于全局默认值。信息足够时直接使用。缺少核心记忆时先查 `.memory/index.md` 或对应文件，文件不可用或信息不足时才用 `memory_search`。`.memory/` 只读，新增或修订记忆请通过 GhostMem MCP 使用 `memory_save` 或 `memory_update`。归档和删除由用户操作。',
 }
 
 export function instructionSnippetFor(language: InstructionLanguage = 'en') {

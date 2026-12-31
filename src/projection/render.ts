@@ -801,7 +801,7 @@ export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, op
   }
   if (!mcpOnly) {
     const indexPath = markdownCode((options.directory ?? '.memory') + '/index.md')
-    lines.push('', 'GhostMem · 如需补查未展开的内容，请查看 ' + indexPath + ' 或使用 memory_search。')
+    lines.push('', 'GhostMem · 缺少相关信息或需核对项目特例时，先查 ' + indexPath + ' 或对应文件。')
     if (!fits(lines)) return ''
   }
   const selected = new Set<RoutedEntry>()

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Clarified lookup order in startup context, client instructions and MCP descriptions. Reuse sufficient context and check local files first for missing core details.
+
 - Shortened user-level Agent instructions to one paragraph. Project guides and MCP initialization retain the six detailed instructions.
 
 - Startup context now applies relevant project rules within the current authorization and prompts for further reading only when portable entries are omitted.

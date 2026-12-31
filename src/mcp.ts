@@ -42,14 +42,14 @@ const fields = {
 }
 const definitions = {
   memory_context: {
-    description: 'Show the active GhostMem project, its groups and member projects, accessible scopes, direct read-only project links, core category counts and existing topics by scope.',
+    description: 'Check project scope, writable permissions, approval policy or category counts. Use before memory writes or when scope is unclear. Skip for ordinary questions answered by existing context.',
     schema: z.strictObject({ cwd }),
     readOnly: true,
     idempotent: true,
   },
   memory_search: {
     description:
-      'If startup context is missing or incomplete, read .memory/index.md in full if present. Check applicable project preferences and conventions before workflows or specialized tools. Project exceptions override global defaults. If rules are unclear or you are blocked, search .memory/ locally first by task keyword and read the relevant entries in full. Skip repeated searches when the text already answers the question. Use this tool when local results are missing or insufficient, for episodic memories, or directly in mcp-only repositories. For past conversations, specify layers: ["transcript"]. Use the linked scope for direct read-only project references. Search first requires all terms. On zero results, eligible queries retry with any keyword group. Separate CJK phrases with spaces. Short queries and technical identifiers can stay strict. Set match to strict to require all terms. Use match: task for a natural language task or focused follow-up. It searches rules, procedures and selected history separately. For a missing detail, search with the known entity and refine the keywords if needed. Verify exact identifiers in the results. Filter core memories by category or topic. Core results include their logical document_path when projected.',
+      'Use injected memory directly when it answers the question. For missing core details, search .memory/ locally first. Use this tool only when files are unavailable or insufficient, in mcp-only projects, or for episodic notes and past conversations (layers: ["transcript"]). Use match: task for natural language requests, strict for all terms, or auto for keyword fallback. Filter by scope, category or topic. Core hits include document_path when projected.',
     schema: z.strictObject({
       query: z.string(),
       match: z.enum(['auto', 'strict', 'task']).optional().describe('Use strict to require every term. The default auto mode can retry empty searches with partial keyword groups.'),
@@ -66,7 +66,7 @@ const definitions = {
   },
   memory_read: {
     description:
-      'Read memories by ID or a transcript by session ID and optional inclusive turn range.',
+      'Read missing details by memory ID or transcript session ID and optional inclusive turn range. Reuse complete entries already available in context or local files.',
     schema: z.strictObject({
       ids: z.array(id).min(1).max(100).optional(),
       session_id: id.optional(),

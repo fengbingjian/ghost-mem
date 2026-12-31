@@ -330,7 +330,8 @@ test('MCP tool schemas and instructions empower AI decisions with faithful-recor
     expect(instructions).toContain('Never create, edit, or delete files under .memory/ directly.')
     expect(listed.tools.map((tool) => tool.name).sort()).toEqual(['memory_context', 'memory_read', 'memory_review', 'memory_save', 'memory_search', 'memory_update'])
     const search = listed.tools.find((item) => item.name === 'memory_search')!
-    expect(search.description).toContain('search .memory/ locally first')
+    expect(search.description).toMatch(/Use injected memory directly.*search \.memory\/ locally first.*only when files are unavailable or insufficient/)
+    expect(search.description).not.toContain('read .memory/index.md in full')
     expect(search.description).toMatch(/episodic|past conversations/)
     expect(search.inputSchema.properties?.category).toMatchObject({
       enum: ['overview', 'architecture', 'conventions', 'operations', 'contracts', 'pitfalls', 'preferences'],

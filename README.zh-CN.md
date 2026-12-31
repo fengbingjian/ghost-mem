@@ -127,7 +127,7 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 搜索、预览和草稿预测共用同一份规划。内联条目的路径为 `index.md`。独立文档显示路径、可读名称及每个作用域最多五个标题提示。`projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）限制索引大小。预算紧张时先缩减关键词，省略路径时明确提示。工作区导入沿用目标机器的策略。
 
-`ghostmem inject` 从数据库实时读取已生效的便携核心记忆。启动时优先选取当前项目的偏好和规范，再按授权补充全局默认值、分组和模板。每条正文完整保留，仅在有便携条目未展开时提示通过索引或 `memory_search` 补查。直接引用项目只展示导航信息。启动注入跳过 `mcp-only` 绑定，手动运行时显示 MCP 提示。安全围栏和提示合计最多 120 行、5700 B，查询预算为 300 ms。
+`ghostmem inject` 从数据库实时读取已生效的便携核心记忆。启动时优先选取当前项目的偏好和规范，再按授权补充全局默认值、分组和模板。每条正文完整保留，有便携条目未展开时，仅提示在缺少相关信息时先查索引。直接引用项目只展示导航信息。启动注入跳过 `mcp-only` 绑定，手动运行时显示 MCP 提示。安全围栏和提示合计最多 120 行、5700 B，查询预算为 300 ms。
 
 Claude Code 在 `UserPromptSubmit` 时按当前请求召回最多两条项目规范和两条操作经验。已有安装可重新执行 `ghostmem init --agents claude` 注册。该 Hook 仅在本地读取请求，查询当前项目已生效的便携核心记忆，跳过超长条目和 `mcp-only` 绑定，沿用现有 Hook 开关。需要补查或读取历史对话时使用 MCP。
 
@@ -197,7 +197,7 @@ ghostmem template detach frontend --project payments
 
 运行 `ghostmem ui`，打开 **系统 > Agent 接入**。
 
-1. **选择告知方式。** `global`（默认）在已接入 Agent 的用户级指令文件中写入一段简短指引。Agent 先用已注入的记忆，按本次授权应用相关规则，缺少内容时查阅 `.memory/index.md` 或使用 `memory_search`。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，包含六条详细指引、项目名和所属分组。两种模式都通过 MCP 初始化提供详细指引。记忆新增与修订通过 MCP 完成，归档和删除由用户操作。GhostMem 仅在内容变化时更新标记块，并在确认 Git 工作树安全后将新建的项目指令文件加入本地忽略规则。
+1. **选择告知方式。** `global`（默认）在已接入 Agent 的用户级指令文件中写入一段简短指引。Agent 先用已注入的记忆，按本次授权应用相关规则，缺少相关核心记忆时先查本地文件，文件不可用或信息不足时再用 `memory_search`。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，包含六条详细指引、项目名和所属分组。两种模式都通过 MCP 初始化提供详细指引。记忆新增与修订通过 MCP 完成，归档和删除由用户操作。GhostMem 仅在内容变化时更新标记块，并在确认 Git 工作树安全后将新建的项目指令文件加入本地忽略规则。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
 CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 11 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
