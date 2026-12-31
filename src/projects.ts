@@ -1,4 +1,4 @@
-import { automationSettings, coreApprovalModes, importDirectory, instructionLanguages } from './config.js'
+import { automationSettings, coreApprovalModes, hookAgents, importDirectory, instructionLanguages } from './config.js'
 import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
@@ -65,7 +65,7 @@ type ConfigPatch = { [K in AutomationSection]?: Partial<Config[K]> } & Partial<P
 }
 export function updateConfig(db: DB, patch: ConfigPatch, expectedConfigHash: string) {
   const allowed = ['scopes', 'hooks', 'daemon', 'extraction', 'ui', 'integration', 'projection', ...Object.keys(automationSettings)]
-  const agentKeys = ['claude-code', 'gemini-cli', 'codex-cli'] as const
+  const agentKeys = hookAgents
   if (!patch || typeof patch !== 'object' || Array.isArray(patch) || Object.keys(patch).some((key) => !allowed.includes(key as typeof allowed[number]))) throw Error('invalid structured config patch')
   const sectionObject = (value: unknown, section: string) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(`invalid structured config section: ${section}`)

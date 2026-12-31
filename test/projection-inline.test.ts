@@ -512,7 +512,8 @@ test('Hook output is bounded after escaping, portable and independent of disk li
   seed('LOCAL-TITLE', 'LOCAL-BODY', { machine: 'A' })
   const result = run(['inject']).stdout
   expect(result).toContain('.memory/index.md')
-  expect(result).not.toMatch(/BODY-PRIVATE|LOCAL-TITLE|LOCAL-BODY|project\/topics\//)
+  expect(result).toContain('BODY-PRIVATE')
+  expect(result).not.toMatch(/LOCAL-TITLE|LOCAL-BODY|project\/topics\//)
   expect(result.match(/<\/ghostmem_context>/g)).toHaveLength(1)
   expect(result.split(/\r\n?|\n/).length).toBeLessThanOrEqual(120)
   expect(Buffer.byteLength(result)).toBeLessThanOrEqual(5700)

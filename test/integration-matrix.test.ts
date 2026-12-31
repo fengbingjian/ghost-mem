@@ -354,7 +354,8 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       mcpFormat: 'opencode',
       mcpKey: 'mcp',
       instructionPath: join(dirname(opencodeConfig), 'AGENTS.md'),
-      supportsHooks: false,
+      hooksPath: join(dirname(opencodeConfig), 'plugins', 'ghostmem.js'),
+      supportsHooks: true,
     },
     pi: {
       name: 'Pi',
@@ -363,7 +364,8 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       mcpFormat: 'mcp-servers',
       mcpKey: 'mcpServers',
       instructionPath: join(piDir, 'AGENTS.md'),
-      supportsHooks: false,
+      hooksPath: join(piDir, 'extensions', 'ghostmem.js'),
+      supportsHooks: true,
     },
     zcode: {
       name: 'ZCode',
@@ -372,7 +374,8 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       mcpFormat: 'zcode',
       mcpKey: 'mcp',
       instructionPath: join(zcodeDir, 'AGENTS.md'),
-      supportsHooks: false,
+      hooksPath: join(zcodeDir, 'cli', 'config.json'),
+      supportsHooks: true,
     },
     antigravity: {
       name: 'Antigravity',
@@ -381,7 +384,8 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       mcpFormat: 'mcp-servers',
       mcpKey: 'mcpServers',
       instructionPath: join(geminiDir, 'GEMINI.md'),
-      supportsHooks: false,
+      hooksPath: join(geminiDir, 'config', 'plugins', 'ghostmem', 'hooks.json'),
+      supportsHooks: true,
     },
     cursor: {
       name: 'Cursor',
@@ -389,7 +393,8 @@ function clientLayouts(env: NodeJS.ProcessEnv, home: string): Record<ClientId, C
       format: 'json',
       mcpFormat: 'mcp-servers',
       mcpKey: 'mcpServers',
-      supportsHooks: false,
+      hooksPath: join(cursorDir, 'hooks.json'),
+      supportsHooks: true,
     },
     vscode: {
       name: 'VS Code',
@@ -557,6 +562,7 @@ test(
       const expectedModified = new Set<string>([layout.mcpPath])
       if (layout.hooksPath && layout.hooksPath !== layout.mcpPath)
         expectedModified.add(layout.hooksPath)
+      if (id === 'antigravity') expectedModified.add(join(dirname(layout.hooksPath!), 'plugin.json'))
       if (layout.instructionPath) expectedModified.add(layout.instructionPath)
       expect(new Set(install.json.modifiedFiles)).toEqual(expectedModified)
       if (!layout.instructionPath)
@@ -586,8 +592,16 @@ test(
         }
       }
 
-      // Hooks exist ONLY for claude-code, gemini-cli, and codex-cli.
-      if (layout.supportsHooks) {
+      if (id === 'opencode' || id === 'pi') {
+        expect(text(layout.hooksPath!)).toContain('ghostmem:init-v1:')
+      } else if (id === 'zcode') {
+        expect(JSON.parse(text(layout.mcpPath)).hooks.events.SessionStart[0].hooks[0]).toMatchObject({ type: 'process', command: process.execPath })
+      } else if (id === 'antigravity' || id === 'cursor') {
+        const doc = JSON.parse(text(layout.hooksPath!))
+        const hook = id === 'antigravity' ? doc.ghostmem.SessionStart[0] : doc.hooks.sessionStart[0]
+        expect(hook.command).toContain('inject')
+        expect(hook.command).toContain(id)
+      } else if (layout.supportsHooks) {
         const hooksDoc = JSON.parse(text(layout.hooksPath!))
         const hooks = hooksDoc.hooks
         expect(hooks, `${id} should have hooks`).toBeTruthy()
@@ -596,7 +610,7 @@ test(
             ? ['SessionStart', 'UserPromptSubmit', 'Stop', 'PreCompact', 'SessionEnd']
             : id === 'gemini-cli'
               ? ['SessionStart', 'AfterAgent', 'PreCompress', 'SessionEnd']
-              : ['Stop', 'PreCompact', 'SessionEnd']
+              : ['SessionStart', 'Stop', 'PreCompact', 'SessionEnd']
         for (const event of expectedEvents) {
           const groups = hooks[event]
           expect(Array.isArray(groups), `${id} missing hooks.${event}`).toBe(true)
@@ -682,7 +696,9 @@ test(
             expect(readFileSync(layout.mcpPath).equals(originalConfigBytes!)).toBe(true)
         }
       }
-      if (layout.supportsHooks) {
+      if (id === 'opencode' || id === 'pi' || id === 'antigravity') {
+        expect(existsSync(layout.hooksPath!)).toBe(false)
+      } else if (layout.supportsHooks) {
         const hooksFile = text(layout.hooksPath!)
         expect(hooksFile).not.toContain('ghostmem:init-v1:')
         expect(hooksFile).not.toContain('hook-entry.js')
@@ -963,7 +979,7 @@ test(
         : []
     function inject(source: 'claude-code' | 'gemini-cli' | 'codex-cli') {
       const result = f.run(['inject', '--cwd', repo, '--source', source], { cwd: repo })
-      if (source === 'gemini-cli') {
+      if (source === 'gemini-cli' || source === 'codex-cli') {
         const output = JSON.parse(result.stdout)
         const context = output?.hookSpecificOutput?.additionalContext
         return {
@@ -1045,7 +1061,7 @@ test(
     for (const source of ['claude-code', 'gemini-cli', 'codex-cli'] as const) {
       const result = inject(source)
       expect(result.enabled, `${source} should not inject`).toBe(false)
-      if (source === 'gemini-cli') expect(JSON.parse(result.output)).toEqual({})
+      if (source === 'gemini-cli' || source === 'codex-cli') expect(JSON.parse(result.output)).toEqual({})
       else expect(result.output.trim()).toBe('')
       capture(source, `master-off-${source}`, false)
     }
@@ -1167,7 +1183,7 @@ test.each([true, false])(
     const installedOpencode = await ui.api('/api/clients/opencode/install', {})
     expect(installedOpencode.status, installedOpencode.body).toBe(200)
     expect(new Set(installedOpencode.json.modifiedFiles)).toEqual(
-      new Set([opencode.mcpPath, opencode.instructionPath!]),
+      new Set([opencode.mcpPath, opencode.hooksPath!, opencode.instructionPath!]),
     )
     expect(existsSync(opencode.mcpPath)).toBe(true)
     expect(existsSync(opencode.instructionPath!)).toBe(true)

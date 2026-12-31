@@ -113,6 +113,13 @@ const schema = z
             'claude-code': z.boolean().default(true),
             'gemini-cli': z.boolean().default(true),
             'codex-cli': z.boolean().default(true),
+            zcode: z.boolean().default(true),
+            opencode: z.boolean().default(true),
+            pi: z.boolean().default(true),
+            'deepseek-harness': z.boolean().default(true),
+            antigravity: z.boolean().default(true),
+            cursor: z.boolean().default(true),
+            vscode: z.boolean().default(true),
           })
           .strict()
           .prefault({}),
@@ -144,6 +151,7 @@ export type Binding = Project['bindings'][number]
 export type Group = Config['groups'][number]
 export type Template = Config['templates'][number]
 export type HookAgent = keyof Config['hooks']['agents']
+export const hookAgents = Object.keys(schema.shape.hooks.unwrap().shape.agents.unwrap().shape) as HookAgent[]
 export type ConfigSnapshot = { hash: string; config: Config }
 export const defaultConfig = () => schema.parse({})
 export const configPath = join(home, 'config.yaml')

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Startup hooks and local plugins now include complete portable core memory bodies within the existing output budget. Added DeepSeek Harness with per-agent MCP isolation. Re-run setup for connected clients to install the new adapters.
+
 - Global defaults now take priority in the index. Overflow and machine-local global entries use separate `global/` and `local/global.md` paths. Run `ghostmem sync` to refresh existing projections.
 
 - Task search retains object words in focused follow-ups and combines separate keyword and phrase rankings. Shared instructions guide agents to refine follow-up queries when details are missing.

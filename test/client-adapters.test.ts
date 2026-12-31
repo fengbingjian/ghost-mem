@@ -32,7 +32,7 @@ const extra = [
   { id: 'vscode', alias: 'vscode', key: 'servers' },
   { id: 'claude-desktop', alias: 'claude-desktop', key: 'mcpServers' },
 ] as const
-const ids = [...legacy, ...extra.map(({ id }) => id)]
+const ids = [...legacy, ...extra.map(({ id }) => id), 'deepseek-harness']
 type ExtraClient = (typeof extra)[number]['id']
 
 const opencodeBinary = [
@@ -86,7 +86,7 @@ beforeEach(() => {
   mkdirSync(userHome)
   mkdirSync(project)
   mkdirSync(env.TMPDIR!)
-  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG', 'PI_CODING_AGENT_DIR', 'ZCODE_HOME'])
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG', 'PI_CODING_AGENT_DIR', 'ZCODE_HOME', 'DSH_HOME', 'GHOSTMEM_DSH_PROFILE', 'COPILOT_HOME'])
     vi.stubEnv(key, undefined)
   for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value)
   argv = process.argv
@@ -145,6 +145,15 @@ function extraPaths(platform = process.platform): Record<ExtraClient, string> {
   }
 }
 
+function hookPaths(id: ExtraClient, path = extraPaths()[id]) {
+  const directory = dirname(path)
+  if (id === 'opencode') return [join(directory, 'plugins', 'ghostmem.js')]
+  if (id === 'pi') return [join(directory, 'extensions', 'ghostmem.js')]
+  if (id === 'antigravity') return ['plugin.json', 'hooks.json'].map(name => join(directory, 'plugins', 'ghostmem', name))
+  if (id === 'cursor') return [join(directory, 'hooks.json')]
+  return []
+}
+
 function expectedEntry(id: string, command = process.execPath) {
   const args = [realpathSync(cli), 'mcp']
   const env = {
@@ -168,9 +177,10 @@ function expectedEntry(id: string, command = process.execPath) {
   }
 }
 
-test('A45 previews all ten with explicit MCP-only instructions and retains the three-client default', () => {
+test('A45 previews all eleven with explicit MCP-only instructions and retains the three-client default', () => {
   const defaults = legacyPaths()
-  const additions = Object.values(extraPaths())
+  const dsh = join(userHome, '.dsh', 'profiles', 'web')
+  const additions = [...extra.flatMap(({ id }) => [...hookPaths(id), extraPaths()[id]]), join(dsh, 'cordis.patch.yml'), join(dsh, 'ghostmem.mjs')]
   const paths = [...defaults, ...additions]
   write(join(userHome, '.opencode', 'bin', 'opencode'), '#!/bin/sh\n', 0o700)
   write(join(userHome, '.local', 'bin', 'agy'), '#!/bin/sh\n', 0o700)
@@ -216,13 +226,13 @@ test('A45 previews all ten with explicit MCP-only instructions and retains the t
   expect(inspectClients({ agents: 'all', instructions: 'none' })).toEqual([])
 
   const clients = detectClients()
-  for (const [index, agent] of clients.entries()) {
+  for (const agent of clients) {
     expect(agent).toMatchObject({
       detected: true,
       configDirExists: true,
       mcpInstalled: true,
-      supportsHooks: index < legacy.length,
-      hooksInstalled: index < 2,
+      supportsHooks: agent.id !== 'claude-desktop',
+      hooksInstalled: !['codex-cli', 'claude-desktop', 'vscode'].includes(agent.id),
     })
   }
   for (const [index, alias] of [
@@ -245,9 +255,9 @@ test('A45 previews all ten with explicit MCP-only instructions and retains the t
   expect(clients[2].mcpSnippet).toEqual({ toml: codexBody })
   expect(readFileSync(defaults[3], 'utf8')).toContain(codexBody)
   for (const { id } of extra) {
-    expect(clients.find((agent) => agent.id === id)?.mcpSnippet).toEqual(
-      json(extraPaths()[id]),
-    )
+    const settings = json(extraPaths()[id])
+    if (id === 'zcode') delete settings.hooks
+    expect(clients.find((agent) => agent.id === id)?.mcpSnippet).toEqual(settings)
   }
 
   expect(
@@ -262,6 +272,126 @@ test('A45 previews all ten with explicit MCP-only instructions and retains the t
     JSON.parse(init(['--agents', 'all', '--uninstall']).stdout).files,
   ).toEqual([])
 }, 30_000)
+
+test('VS Code only installs the shared Copilot hook when explicitly requested', () => {
+  const hook = join(userHome, '.copilot', 'hooks', 'ghostmem.json')
+  const flags = ['--agents', 'vscode', '--instructions', 'none']
+  init(flags)
+  expect(existsSync(hook)).toBe(false)
+  init([...flags, '--uninstall'])
+  expect(existsSync(hook)).toBe(false)
+  init(flags)
+  expect(JSON.parse(init([...flags, '--copilot-hooks']).stdout).files).toEqual([hook])
+  expect(json(hook).hooks.sessionStart[0].command).toContain('inject')
+  expect(JSON.parse(init([...flags, '--copilot-hooks']).stdout).files).toEqual([])
+  init([...flags, '--uninstall'])
+  expect(existsSync(hook)).toBe(false)
+})
+
+test.each(['desktop', 'web'])('DeepSeek Harness %s keeps user YAML and rolls back the plugin together with its patch', profile => {
+  env.DSH_HOME = join(sandbox, 'dsh')
+  env.GHOSTMEM_DSH_PROFILE = profile
+  const directory = join(env.DSH_HOME, 'profiles', profile)
+  const patch = join(directory, 'cordis.patch.yml')
+  const plugin = join(directory, 'ghostmem.mjs')
+  const original = '# Keep this comment\n- id: user-config\n  disabled: true # a user choice\n'
+  write(patch, original)
+  const flags = ['--agents', 'dsh', '--instructions', 'none']
+  const result = JSON.parse(init(flags).stdout)
+  expect(result.files).toEqual([patch, plugin])
+  expect(readFileSync(patch, 'utf8').startsWith(original)).toBe(true)
+  expect(spawnSync(process.execPath, ['--check', plugin]).status).toBe(0)
+  expect(JSON.parse(init(flags).stdout).files).toEqual([])
+  env.GHOSTMEM_DSH_PROFILE = profile === 'web' ? 'desktop' : 'web'
+  init(['--rollback', result.backupId])
+  expect(existsSync(plugin)).toBe(false)
+  expect(readFileSync(patch, 'utf8')).toBe(original)
+  env.GHOSTMEM_DSH_PROFILE = profile
+  init(flags)
+  const modified = readFileSync(plugin, 'utf8') + '// user edit\n'
+  write(plugin, modified)
+  expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual([])
+  expect(readFileSync(plugin, 'utf8')).toBe(modified)
+  expect(readFileSync(patch, 'utf8')).toContain('ghostmem-runtime')
+})
+
+test('DeepSeek Harness mounts MCP once per main agent and releases a cancelled mount', () => {
+  const directory = join(userHome, '.dsh', 'profiles', 'web')
+  init(['--agents', 'dsh', '--instructions', 'none'])
+  for (const name of ['dsh-llm', 'dsh-mcp-client']) {
+    const module = join(directory, 'node_modules', '@deepseek-ai', name)
+    write(join(module, 'package.json'), JSON.stringify({ type: 'module', exports: './index.js' }))
+    write(join(module, 'index.js'), 'export const createUserMessage = message => message')
+  }
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { apply } from './ghostmem.mjs'
+    const handlers = {}
+    apply({ on(name, fn) { handlers[name] = fn } })
+    const mounts = []
+    const controller = new AbortController()
+    const create = (cwd, origin = 'user') => ({
+      session: { id: cwd, header: { cwd, origin } }, status: 'idle',
+      ctx: { plugin(_, options) {
+        const fiber = { options, disposed: false, await() {}, dispose() { this.disposed = true } }
+        mounts.push(fiber)
+        return fiber
+      } },
+      inject() { throw Error('Unexpected injection into an unbound project') },
+    })
+    const agent = create(process.argv[1])
+    const start = input => handlers['agent/created'](input)
+    await start({ agent, source: 'startup' })
+    await start({ agent, source: 'startup' })
+    await start({ agent: create('/'), source: 'startup' })
+    await start({ agent: create(process.env.HOME), source: 'startup' })
+    await start({ agent: create('relative'), source: 'startup' })
+    await start({ agent: create(process.argv[1], 'subagent'), source: 'startup' })
+    await start({ agent: create(process.argv[1]) })
+    assert.equal(mounts.length, 1)
+    assert.deepEqual(mounts[0].options.args.slice(-2), ['--cwd', process.argv[1]])
+    const cancelled = create(process.argv[1])
+    const mount = cancelled.ctx.plugin
+    cancelled.ctx.plugin = (...args) => {
+      const fiber = mount(...args)
+      fiber.await = () => controller.abort()
+      return fiber
+    }
+    await start({ agent: cancelled, source: 'startup', signal: controller.signal })
+    assert.equal(mounts[1].disposed, true)
+    assert.equal(mounts[0].disposed, false)
+    await handlers.dispose()
+    assert.equal(mounts[0].disposed, true)
+  `, project], { cwd: directory, env, encoding: 'utf8', timeout: 10_000 })
+  expect(result.status, result.stderr).toBe(0)
+})
+
+test('ZCode preserves user hooks and disabled state in the same transaction as MCP', () => {
+  const path = extraPaths().zcode
+  const user = { matcher: 'startup', hooks: [{ type: 'process', command: 'user-hook', args: [] }] }
+  const original = { hooks: { enabled: false, events: { SessionStart: [user] } }, mcp: { servers: {} } }
+  write(path, JSON.stringify(original))
+  const flags = ['--agents', 'zcode', '--instructions', 'none']
+  expect(JSON.parse(init(flags).stdout).files).toEqual([path])
+  const settings = json(path)
+  expect(settings.hooks.enabled).toBe(false)
+  expect(settings.hooks.events.SessionStart[0]).toEqual(user)
+  expect(settings.hooks.events.SessionStart[1]).not.toHaveProperty('matcher')
+  expect(settings.mcp.servers.ghostmem).toEqual(expectedEntry('zcode'))
+  expect(JSON.parse(init(flags).stdout).files).toEqual([])
+  init([...flags, '--uninstall'])
+  expect(json(path)).toEqual(original)
+  delete (original.hooks as { enabled?: boolean }).enabled
+  write(path, JSON.stringify(original))
+  init(flags)
+  expect(json(path).hooks).not.toHaveProperty('enabled')
+  const changed = json(path)
+  changed.hooks.events.SessionStart[1].matcher = 'resume'
+  write(path, JSON.stringify(changed))
+  expect(JSON.parse(init(flags).stdout).files).toEqual([])
+  init([...flags, '--uninstall'])
+  expect(json(path).hooks.events.SessionStart[0]).toEqual(user)
+})
 
 test.each(extra)(
   'A45 $id installs its MCP format and preserves user-managed settings',
@@ -302,8 +432,10 @@ test.each(extra)(
           }
     const server = expectedEntry(id)
     const installed = withGhostMem(server)
+    const files = [...hookPaths(id), path]
+    if (id === 'zcode') Object.assign(installed, { hooks: { enabled: true, events: { SessionStart: [{ hooks: [expect.objectContaining({ type: 'process', command: process.execPath })] }] } } })
     write(path, JSON.stringify(original))
-    expect(JSON.parse(init(flags).stdout).files).toEqual([path])
+    expect(JSON.parse(init(flags).stdout).files).toEqual(files)
     expect(json(path)).toEqual(installed)
     expect(JSON.parse(init(flags).stdout).files).toEqual([])
 
@@ -311,9 +443,7 @@ test.each(extra)(
     write(path, JSON.stringify(withGhostMem(oldEntry)))
     expect(JSON.parse(init(flags).stdout).files).toEqual([path])
     expect(json(path)).toEqual(installed)
-    expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual([
-      path,
-    ])
+    expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual(files)
     expect(json(path)).toEqual(original)
 
     const custom =
@@ -330,10 +460,8 @@ test.each(extra)(
       expect(init(flags).stderr).toContain(
         'preserved an existing user-managed MCP entry',
       )
-      expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual(
-        [],
-      )
-      expect(readFileSync(path, 'utf8')).toBe(contents)
+      expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual(id === 'zcode' ? [path] : hookPaths(id))
+      expect(json(path)).toEqual(JSON.parse(contents))
     }
   },
   30_000,
@@ -364,22 +492,20 @@ test('A45 OpenCode honors OPENCODE_CONFIG and falls back to the home config dire
   const path = join(sandbox, 'custom', 'opencode.json')
   env.OPENCODE_CONFIG = path
   vi.stubEnv('OPENCODE_CONFIG', path)
-  expect(inspectClients({ agents: 'opencode' })[0].path).toBe(path)
-  expect(JSON.parse(init(flags).stdout).files).toEqual([path])
+  expect(inspectClients({ agents: 'opencode', instructions: 'none' }).map(item => item.path)).toEqual([...hookPaths('opencode', path), path])
+  expect(JSON.parse(init(flags).stdout).files).toEqual([...hookPaths('opencode', path), path])
   expect(json(path)).toEqual({ mcp: { ghostmem: expectedEntry('opencode') } })
   expect(
     detectClients().find(({ id }) => id === 'opencode')?.mcpInstalled,
   ).toBe(true)
   expect(existsSync(extraPaths().opencode)).toBe(false)
-  expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual([
-    path,
-  ])
+  expect(JSON.parse(init([...flags, '--uninstall']).stdout).files).toEqual([...hookPaths('opencode', path), path])
   delete env.OPENCODE_CONFIG
   delete env.XDG_CONFIG_HOME
   vi.stubEnv('OPENCODE_CONFIG', undefined)
   vi.stubEnv('XDG_CONFIG_HOME', undefined)
   const fallback = join(userHome, '.config', 'opencode', 'opencode.json')
-  expect(JSON.parse(init(flags).stdout).files).toEqual([fallback])
+  expect(JSON.parse(init(flags).stdout).files).toEqual([...hookPaths('opencode', fallback), fallback])
   expect(
     detectClients().find(({ id }) => id === 'opencode')?.mcpInstalled,
   ).toBe(true)
@@ -396,7 +522,7 @@ test.each(['darwin', 'linux'] as const)(
         inspectClients({ agents: 'vscode,claude-desktop', instructions: 'none' }).map(
           ({ path }) => path,
         ),
-      ).toEqual([paths.vscode, paths['claude-desktop']])
+      ).toEqual([...hookPaths('vscode'), paths.vscode, paths['claude-desktop']])
     } finally {
       Object.defineProperty(process, 'platform', original)
     }

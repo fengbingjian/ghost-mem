@@ -20,7 +20,7 @@ import { linkDetailed as link, unlinkBinding, groupDetailed as group, editProjec
 import { installPresets, templateDirectory } from './templates.js'
 import { WorkerRunner } from './worker.js'
 import { z } from 'zod'
-import { configureClientInstructions, detectClients, inspectClients, inspectProjectAgentsMd, instructionModes, instructionSnippetFor, isAgentId, listClientBackups, rollbackClientBackup, setInstructionLanguage, setInstructionMode, setupClients } from './init.js'
+import { configureClientInstructions, detectClients, installCopilotHook, inspectClients, inspectProjectAgentsMd, instructionModes, instructionSnippetFor, isAgentId, listClientBackups, rollbackClientBackup, setInstructionLanguage, setInstructionMode, setupClients } from './init.js'
 import { projectInstructionPreview } from './client-instructions.js'
 import { redact } from './security/redact.js'
 import { allowed, type ScopeContext } from './access.js'
@@ -197,7 +197,7 @@ const bindingId = z.string().min(1).max(128)
 const projectBindings = z.array(z.strictObject({ bindingId, enabled: z.boolean() }))
   .refine((bindings) => new Set(bindings.map(({ bindingId }) => bindingId)).size === bindings.length)
 const clientInstall = z.strictObject({ instructionsMode: z.enum(instructionModes).optional(),
-  bindingIds: z.array(bindingId).optional(), experimentalHooks: z.boolean().optional() })
+  bindingIds: z.array(bindingId).optional(), experimentalHooks: z.boolean().optional(), copilotHooks: z.boolean().optional() })
 const clientMode = z.strictObject({ mode: z.enum(['global', 'project']), expectedConfigHash: z.string() })
 const clientLanguage = z.strictObject({ language: z.enum(instructionLanguages), expectedConfigHash: z.string() })
 const clientUninstall = z.strictObject({ removeInstructions: z.boolean().optional() })
@@ -750,6 +750,12 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
         : configureClientInstructions('project', clientBody(projectInstructions, body), snap, db)
       return sendJson(res, 200, { committed: true, ...result, ...clientState(snapshot()) })
     }
+    if (path === '/api/clients/vscode/copilot-hook') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
+      clientBody(z.strictObject({}), await readJson(req))
+      const result = installCopilotHook()
+      return sendJson(res, 200, { committed: true, ...result, ...clientState(snapshot()) })
+    }
     const clientMatch = /^\/api\/clients\/([^/]+)\/(install|uninstall|instructions)$/.exec(path)
     if (clientMatch) {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed')
@@ -758,11 +764,11 @@ export async function startUi(options: UiOptions = {}, lifecycle?: UiLifecycle) 
       const body = await readJson(req)
       let result
       if (action === 'install') {
-        const { instructionsMode, bindingIds, experimentalHooks } = clientBody(clientInstall, body)
+        const { instructionsMode, bindingIds, experimentalHooks, copilotHooks } = clientBody(clientInstall, body)
         const usesProjects = instructionsMode === 'project' || instructionsMode === 'both'
         if (usesProjects ? !bindingIds?.length : bindingIds?.length)
           throw new HttpError(400, 'Select linked bindings only for project instructions')
-        result = setupClients({ agents: id, instructions: instructionsMode, bindingIds, experimentalHooks }, snap, db)
+        result = setupClients({ agents: id, instructions: instructionsMode, bindingIds, experimentalHooks, copilotHooks }, snap, db)
       } else if (action === 'uninstall') {
         result = setupClients({ agents: id, uninstall: true, ...clientBody(clientUninstall, body) }, snap)
       } else {

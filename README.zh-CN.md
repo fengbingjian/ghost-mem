@@ -11,14 +11,14 @@
 ## 核心特性
 
 - **四层记忆架构（L0–L3）**：
-  - **L0（导航索引）**：精简总览索引（`.memory/index.md` 与 `ghostmem inject` 实时注入）
+  - **L0（导航索引）**：精简总览索引（`.memory/index.md`）
   - **L1（`core` 核心记忆）**：经确认的长期架构约束、接口契约与避坑经验，自动投影至项目内只读目录 `.memory/project/` 与 `.memory/groups/<slug>/`
   - **L2（`episodic` 情景记忆）**：按会话自动生成的确定性摘要与阶段性排查记录，仅保存在 SQLite 中通过 MCP 检索，不污染代码仓
   - **L3（`transcript` 去噪对话记录）**：增量归档、去除冗余工具输出并做密钥脱敏后的对话历史，支持按会话与轮次范围回溯
 - **单项目隔离 + 多项目 Group 共享**：项目间默认严格隔离，前后端或微服务关联仓库可通过 Group 共享契约与术语；未注册的嵌套 Git 仓库与 submodule 不会越权继承父目录记忆，原生支持 Git worktree。
 - **真正安全的 Git 零侵入**：通过仓库本地 `.git/info/exclude`（根锚定规则、多 worktree 安全并集）与可选 `.ignore` / `.rgignore` 实现 `git status` 零污染，绝不覆盖或隐藏用户已有的本地文件。
 - **公共记忆模板**：可被全局、分组或项目实时引用的可复用 L1 记忆包（`ghostmem template ...`、`ghostmem add --template`）。内置 4 套中文预设（前端、后端、API 设计、通用工程与 Git），按分类或领域专题嵌入引用范围的文档，修改后同步投影、MCP 与 `inject`。
-- **多 Agent Hook + MCP 集成（10 类客户端）**。提供 6 个 stdio MCP 工具、连接级 `AccessBoundary` 权限隔离、轻量 Hook 捕获和带防注入围栏的 `SessionStart` 注入。支持 Claude Code、Gemini CLI、Codex CLI、OpenCode、Pi、ZCode、Antigravity、Cursor、VS Code 和 Claude Desktop。
+- **11 类客户端**。GhostMem 提供 6 个 stdio MCP 工具，按项目隔离权限。支持启动注入的客户端可自动加载核心记忆正文。Claude Code、Gemini CLI 和 Codex CLI 另有轻量会话捕获。
 - **无 Daemon 同样完整可用**：提供可选轻量后台守护进程（`ghostmem daemon`），停止 Daemon 时 CLI、MCP、Hook 捕获与手动 `ghostmem flush` 全部正常工作。
 - **Portable + 本机记忆**：每条记忆将作用域与正交的 `portable` / `machine` locality 结合；独立加固的本地管理页面（`ghostmem ui`）将菜单划分为「概览 / 记忆中心 / 工作区 / 系统」，提供搜索测试、审核、项目、模板、记忆、对话归档与配置视图。
 
@@ -82,7 +82,7 @@ Coding Agent 接入后，首次在新 Git 仓库调用 GhostMem MCP 时会自动
 
 - **`full`**：生成 `.memory/` 只读投影，在本地 `info/exclude` 中维护根锚定忽略规则，并在确认安全的前提下创建归属 GhostMem 的 `.ignore`（或仅对 ripgrep 生效的 `.rgignore`），使搜索工具能够检索 `.memory/`。
 - **`projection-only`**：生成 `.memory/` 投影并维护本地 `info/exclude`，跳过搜索覆盖文件。
-- **`mcp-only`**：不在仓库内写入任何文件，仅通过 MCP 与 Hook 使用记忆。
+- **`mcp-only`**：不在仓库内写入任何文件，通过 MCP 使用记忆。
 
 ### 索引模型与投影结构
 
@@ -127,7 +127,7 @@ GhostMem 的索引以每个项目唯一的 `.memory/index.md` 为入口，背后
 
 搜索、预览和草稿预测共用同一份规划。内联条目的路径为 `index.md`。独立文档显示路径、可读名称及每个作用域最多五个标题提示。`projection.index_max_lines`（40–500，默认 200）和 `projection.index_max_bytes`（2048–32768 B，默认 12288 B）限制索引大小。预算紧张时先缩减关键词，省略路径时明确提示。工作区导入沿用目标机器的策略。
 
-`ghostmem inject` 只查询便携条目，直接引用也遵循此规则。实时提示包含作用域、标题关键词和索引入口，`mcp-only` 项目显示 MCP 提示。含安全包装最多 120 行和 5700 B。
+`ghostmem inject` 从数据库实时读取已生效的便携核心记忆。启动时优先选取当前项目的偏好和规范，再按授权补充全局默认值、分组和模板。每条正文完整保留，超出预算的条目可通过索引或 `memory_search` 补查。直接引用项目只展示导航信息。启动注入跳过 `mcp-only` 绑定，手动运行时显示 MCP 提示。安全围栏和提示合计最多 120 行、5700 B，查询预算为 300 ms。
 
 Claude Code 在 `UserPromptSubmit` 时按当前请求召回最多两条项目规范和两条操作经验。已有安装可重新执行 `ghostmem init --agents claude` 注册。该 Hook 仅在本地读取请求，查询当前项目已生效的便携核心记忆，跳过超长条目和 `mcp-only` 绑定，沿用现有 Hook 开关。需要补查或读取历史对话时使用 MCP。
 
@@ -200,7 +200,7 @@ ghostmem template detach frontend --project payments
 1. **选择告知方式。** `global`（推荐、默认）在已接入 Agent 的系统级文件写入精简说明，无需修改项目文件。`project` 在已链接且启用投影的项目根目录维护 `AGENTS.md` 标记块，在全局和 MCP 共用的六条指引后补充项目名和所属分组。只有内容变化时才写盘，新建文件在确认 Git 工作树安全时自动加入本地忽略规则。两种方式共用同一份双语数据源：Agent 先读 `.memory/index.md`，执行项目流程前确认相关偏好和规范，已读信息足够时无需重复检索，本地结果不足或项目为 `mcp-only` 时用 `memory_search`，查历史对话时指定 `layers: ["transcript"]`，所有新增与修订通过 GhostMem MCP 处理，严禁直接创建、编辑或删除 `.memory/` 文件；归档与删除仍由用户在 CLI 或 Web 页面显式操作。
 2. **打开需要的 Agent 接入开关。** GhostMem 会自动配置 MCP、受支持的 Hooks 和所选告知方式。Cursor 和 Claude Desktop 在全局模式使用内置 MCP 引导。关闭开关会移除 GhostMem 写入的配置。只要 Gemini CLI 和 Antigravity 中任意一个还在接入，就会保留共享的全局指令块。
 
-CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 10 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
+CLI 使用同一个 `integration.instruction_mode` 设置。省略 `--agents` 时选择 Claude Code、Gemini CLI 和 Codex CLI，`all` 选择全部 11 个客户端。配置文件需使用严格 JSON，Hook 命令使用绝对路径。 接入时可用 `ghostmem init --instructions global` 或 `ghostmem init --instructions project` 选择告知方式。
 
 ```sh
 ghostmem config get integration.instruction_mode
@@ -218,16 +218,19 @@ ghostmem init --rollback <backupId>
 | --- | --- |
 | **Claude Code** | 用户级 MCP 配置、防注入围栏 `SessionStart`、`UserPromptSubmit` 与静默 `Stop` / `PreCompact` / `SessionEnd` 捕获（项目 JSONL 对话日志） |
 | **Gemini CLI** | MCP、JSON 格式 `SessionStart`（`additionalContext`）与 `{}` 捕获响应（`AfterAgent` / `PreCompress` / `SessionEnd`）；支持 `~/.gemini/tmp/**/chats/*.json` 快照，缺少 `transcript_path` 时降级提示手动 `ingest` |
-| **Codex CLI** | MCP TOML 配置和原生捕获 Hook（实验性），也支持手动 `ghostmem ingest` |
-| **OpenCode** | 写入 `opencode.json` 的 `mcp.<name>` 本地命令格式；全局指令文件 `~/.config/opencode/AGENTS.md`（已在本机 `opencode v2.6.0` 实测通过） |
-| **Pi** | 写入 `~/.pi/agent/mcp.json`（`mcpServers.<name>`）；全局指令文件 `~/.pi/agent/AGENTS.md`（支持 `PI_CODING_AGENT_DIR`） |
-| **ZCode** | 写入 `~/.zcode/cli/config.json`（`mcp.servers.<name>` `stdio` 格式）；全局指令文件 `~/.zcode/AGENTS.md`（支持 `ZCODE_HOME`） |
-| **Antigravity（`agy`）** | 写入 `~/.gemini/config/mcp_config.json` |
-| **Cursor** | 写入 `~/.cursor/mcp.json` |
-| **VS Code** | 写入 VS Code User `mcp.json`（`servers.<name>` 格式） |
-| **Claude Desktop** | 写入 `claude_desktop_config.json` |
+| **Codex CLI** | MCP TOML 配置、`SessionStart` 注入和实验性捕获 Hook。显式指定告知模式时用 `--experimental-hooks` 安装 Hook。在 Codex 中用 `/hooks` 检查并信任新钩子。 |
+| **OpenCode** | `opencode.json` 中的 MCP 配置，`plugins/ghostmem.js` 在 OpenCode 2 的会话上下文中补充正文。 |
+| **Pi** | `~/.pi/agent/mcp.json` 配置 MCP，`extensions/ghostmem.js` 在每轮重建系统提示时附上正文。支持 `PI_CODING_AGENT_DIR`。 |
+| **ZCode** | 在 `~/.zcode/cli/config.json` 一次合并 MCP 与 `hooks.events.SessionStart`。支持 `ZCODE_HOME`。 |
+| **Antigravity（`agy`）** | `~/.gemini/config/mcp_config.json` 和 `plugins/ghostmem/` 启动插件。 |
+| **Cursor** | `~/.cursor/mcp.json` 和 `hooks.json` 的 `sessionStart`。 |
+| **VS Code** | VS Code User `mcp.json` 和 GitHub Copilot 的 `~/.copilot/hooks/ghostmem.json`。用 `ghostmem init --agents vscode --copilot-hooks` 显式启用 VS Code 与 Copilot CLI 共用的钩子。 |
+| **Claude Desktop** | 通过 MCP 和项目指令访问记忆。 |
+| **DeepSeek Harness** | `ghostmem init --agents dsh` 安装 Cordis 插件。每个主 Agent 按会话目录挂载独立 MCP 并注入正文。 |
 
-Claude Code、Gemini CLI、Codex CLI 支持通过 `hooks.agents.<id>`（`claude-code`、`gemini-cli`、`codex-cli`）按 Agent 开关记忆注入，可在 **系统 > Agent 接入** 或 CLI 中调整：
+DeepSeek Harness 优先沿用已安装的配置。首次安装时优先选用已有的 `desktop` 配置，否则使用 `web`。通过 `GHOSTMEM_DSH_PROFILE` 选择配置，`DSH_HOME` 指定根目录。安装后重启客户端。已有安装可重新执行对应的 `ghostmem init --agents <别名>` 更新。
+
+在 **系统 > Agent 接入** 或 CLI 中使用 `hooks.agents.<id>` 控制启动注入。`hooks.enabled` 控制所有 Hook，MCP 可独立使用。
 
 ```sh
 ghostmem config set hooks.agents.claude-code false

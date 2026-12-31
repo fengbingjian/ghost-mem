@@ -2209,12 +2209,14 @@ function switchInput(checked, label) {
 }
 function showMcp(agent, snippet) {
   const toml = typeof agent.mcpSnippet.toml === 'string'
-  const format = toml ? 'TOML' : 'JSON'
-  const text = toml ? agent.mcpSnippet.toml : JSON.stringify(agent.mcpSnippet, null, 2)
+  const yaml = typeof agent.mcpSnippet.yaml === 'string'
+  const format = toml ? 'TOML' : yaml ? 'YAML' : 'JSON'
+  const text = toml ? agent.mcpSnippet.toml : yaml ? agent.mcpSnippet.yaml : JSON.stringify(agent.mcpSnippet, null, 2)
   const modal = openDialog(`${agent.name} 配置预览`)
-  modal.body.append(h('h3', { text: `MCP 配置 · ${format}` }), pathLabel(agent.mcpPath), h('pre', { class: 'code-block', text }),
+  modal.body.append(h('h3', { text: yaml ? 'Cordis 插件配置 · YAML' : `MCP 配置 · ${format}` }), pathLabel(agent.mcpPath), h('pre', { class: 'code-block', text }),
+    yaml && h('p', { text: '运行 ghostmem init --agents dsh 安装插件和配置。' }),
     h('h3', { text: '唤醒引导片段' }), h('pre', { class: 'code-block', text: snippet }))
-  modal.setActions(button('复制 MCP', () => copy(text)), button('复制引导片段', () => copy(snippet), 'primary'))
+  modal.setActions(button(yaml ? '复制 YAML' : '复制 MCP', () => copy(text)), button('复制引导片段', () => copy(snippet), 'primary'))
 }
 function instructionPreviewDialog(global, project) {
   const modal = openDialog('预览说明内容', 'modal instruction-preview-dialog')
@@ -2256,7 +2258,7 @@ async function agentsPage(route) {
   const [clients, configured] = await Promise.all([api('/api/clients'), api('/api/config')])
   const { agents, backups, projectAgentsMd, instructionSnippet, instructionMode, instructionLanguage = 'en', projectInstructionPreview } = clients
   const symbols = { 'claude-code': 'sparkle', 'gemini-cli': 'bolt', 'codex-cli': 'terminal', opencode: 'code', pi: 'bot', zcode: 'code',
-    antigravity: 'diagonal', cursor: 'code', vscode: 'code', 'claude-desktop': 'machine' }
+    antigravity: 'diagonal', cursor: 'code', vscode: 'code', 'claude-desktop': 'machine', 'deepseek-harness': 'bot' }
   const projectMode = instructionMode === 'project'
   const eligibleProjects = projectAgentsMd.filter(({ gitMode }) => gitMode !== 'mcp-only')
   const enabledProjects = eligibleProjects.filter(({ hasBlock }) => hasBlock).length
@@ -2293,7 +2295,9 @@ async function agentsPage(route) {
       if (item.agent.hooksInstalled) {
         if (!hooksEnabled) text = 'Hook 已暂停'
         else if (!perAgentOn) text = 'Hook 已关闭'
-        else text = 'Hook 生效中'
+        else text = item.agent.id === 'codex-cli' ? '已安装 · 在 /hooks 中确认信任' : 'Hook 已安装'
+      } else if (item.agent.mcpInstalled && item.agent.id !== 'vscode') {
+        text = '重新接入以安装 Hook'
       }
       item.hookStatus.textContent = text
     }
@@ -2376,9 +2380,12 @@ async function agentsPage(route) {
       ({ backups }) => clientRollbackDialog(`回滚 · ${agent.name}`, backups, rolledBack)), 'ghost', undefined, { disabled: !agent.backupsCount })
     const preview = button('预览', () => showMcp(agent, projectMode ? projectInstructionPreview ?? instructionSnippet : instructionSnippet),
       'ghost', undefined, { title: '配置预览', 'aria-label': `${agent.name} 配置预览` })
+    const sharedHook = agent.id === 'vscode' && agent.mcpInstalled && !agent.hooksInstalled
     const hookStatus = agent.supportsHooks ? h('span') : null
-    const toggle = agent.mcpInstalled && agent.supportsHooks && hookToggle(agentHooks[agent.id] !== false,
-      `${agent.name} Hook 注入与捕获`, (enabled) => ({ agents: { [agent.id]: enabled } }), (enabled) => { agentHooks[agent.id] = enabled })
+    const capture = ['claude-code', 'gemini-cli', 'codex-cli'].includes(agent.id)
+    const hookLabel = capture ? '记忆注入与会话捕获' : '记忆注入'
+    const toggle = agent.mcpInstalled && agent.hooksInstalled && hookToggle(agentHooks[agent.id] !== false,
+      `${agent.name} ${hookLabel}`, (enabled) => ({ agents: { [agent.id]: enabled } }), (enabled) => { agentHooks[agent.id] = enabled })
     if (hookStatus) agentHookControls.push({ agent, hookStatus, toggle })
     const useGlobalFile = !projectMode && agent.globalInstructionsPath
     const wakeUp = projectMode ? (enabledProjects ? '项目指令' : '项目指令待同步')
@@ -2386,7 +2393,7 @@ async function agentsPage(route) {
     const capability = agent.supportsHooks ? 'MCP + Hook' : '仅 MCP'
     const status = agent.mcpInstalled ? ['connected', '已接入'] : agent.detected ? ['detected', '已检测'] : ['undetected', '未检测']
     const details = agent.mcpInstalled
-      ? ['MCP 已就绪', hookStatus && [' · ', hookStatus], ' · ', wakeUp] : [capability, ' · 未接入']
+      ? ['MCP 已配置', hookStatus && [' · ', hookStatus], ' · ', wakeUp] : [capability, ' · 未接入']
     return h('article', { class: 'agent-card', 'data-agent': agent.id },
       h('div', { class: 'agent-head' }, tile(symbols[agent.id] || 'terminal', `agent-symbol ${agent.mcpInstalled ? '' : 'neutral'}`),
         h('div', { class: 'agent-name' }, h('h3', { class: 'ellipsis', text: agent.name, title: agent.name }),
@@ -2394,9 +2401,11 @@ async function agentsPage(route) {
         h('label', { class: 'switch-row agent-access-toggle', title: `${agent.name} 接入` }, access)),
       h('div', { class: 'agent-body' }, h('div', { class: 'agent-capability' }, details),
         h('div', { class: 'agent-target-path' }, pathLabel(useGlobalFile || agent.mcpPath))),
-      h('div', { class: 'agent-foot' }, toggle ? h('label', { class: 'switch-row', title: 'Hook 注入与会话捕获' }, 'Hook 注入', toggle)
+      h('div', { class: 'agent-foot' }, toggle ? h('label', { class: 'switch-row', title: hookLabel }, 'Hook 注入', toggle)
         : h('span', { class: 'agent-protocol', text: agent.supportsHooks ? 'MCP + Hook' : 'MCP' }),
-      h('div', { class: 'agent-actions' }, rollback, preview)))
+      h('div', { class: 'agent-actions' }, sharedHook && button('启用 Copilot 注入', () =>
+        confirm('启用共享 Copilot 钩子', 'VS Code 和 Copilot CLI 共用此钩子。两者都会在会话开始时收到已授权项目的记忆。',
+          '启用', () => write(endpoint('clients', agent.id, '/copilot-hook'), 'POST', {}), feedback('已启用共享注入')), 'ghost'), rollback, preview)))
   }
   const languageSelect = select([
     ['en', '指令语言：English（默认）'],
@@ -3658,7 +3667,7 @@ async function settingsPage(route) {  const [settings, session, options] = await
     settingsRow('Agent 指令语言', '控制写入全局或项目 AGENTS.md 及 MCP 引导的语言版本（保存后同步更新已接入客户端）。', instructionLanguage, 'label'),
     settingsRow('新 Git 仓库自动接入', 'Agent 在未注册的 Git 仓库调用 MCP 时自动识别并接入（开箱即用，跳过已手动解绑的目录）。', autoRegister, 'label'),
     settingsRow('自动接入默认模式', '', autoRegisterMode, 'label'),
-    settingsRow('Hooks 总开关', '控制支持 Hook 的 Agent（Claude Code、Gemini CLI、Codex CLI）的记忆注入与会话捕获。', hooks, 'label'),
+    settingsRow('Hooks 总开关', '控制各 Agent 的启动记忆注入，以及 Claude Code、Gemini CLI 和 Codex CLI 的会话捕获。', hooks, 'label'),
     settingsRow('自动提取', '从会话中识别和提取候选记忆。', extraction, 'label'),
     settingsRow('Web 管理台权限校验', '默认开启一次性令牌与会话校验；关闭后可直接访问与刷新（重启 ghostmem ui 后生效）。', uiAuth, 'label'),
     ...projectionRows,

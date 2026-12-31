@@ -768,29 +768,81 @@ export function renderIndex(db: DB, ctx: Context, _machine?: MachineSnapshot, op
   const maxLines = Math.min(120, indexLimit(options.maxLines, 120))
   const maxBytes = Math.min(5700, indexLimit(options.maxBytes, 5700))
   const fits = (lines: string[]) => lines.length <= maxLines && markdownBytes(lines) <= maxBytes
-  const lines = [`# ${boundedLabel(ctx.project.name, 160)}`, '', mcpOnly
+  const indexPath = markdownCode((options.directory ?? '.memory') + '/index.md')
+  const lines = ['# ' + boundedLabel(ctx.project.name, 160), '', mcpOnly
     ? 'MCP-only 模式：请通过 MCP 工具读写与检索记忆。'
-    : `GhostMem · 请完整阅读 ${markdownCode(`${options.directory ?? '.memory'}/index.md`)}，操作前或遇阻时按关键词搜索。`]
+    : 'GhostMem · 其余内容请查阅 ' + indexPath + ' 或使用 memory_search。']
   if (!fits(lines)) return ''
-  let linked = false
-  for (const scope of scopes(docs, sources)) {
-    const reference = scope.heading.startsWith('### ')
-    const rows = scope.docs.filter((doc) => !doc.topology)
-    if (!rows.length) continue
-    const heading = [...(reference && !linked ? [linkedHeading] : []), scope.heading]
-    if (scope.heading === '## 全局') heading.push(globalNote)
-    if (!fits([...lines, ...heading])) continue
-    lines.push(...heading)
-    if (reference) linked = true
-    for (const doc of rows) {
-      const titles = doc.entries.slice(0, 3).map(({ title }) => boundedLabel(briefText(title, 32), HINT_MAX_BYTES))
-      const label = boundedLabel(doc.title, 96)
-      const hint = `- ${label}：${titles.join('、')}`
-      if (fits([...lines, hint])) lines.push(hint)
-      else if (fits([...lines, `- ${label}`])) lines.push(`- ${label}`)
+  const sections = scopes(docs, sources).filter(scope => scope.docs.length)
+  // Pick whole entries in priority order, then present them in index order.
+  const priority = [...sections].sort((a, b) => Number(b.heading === '## 当前项目') - Number(a.heading === '## 当前项目'))
+  const candidates: RoutedEntry[] = []
+  const eligible = new Set<DocumentGroup>()
+  let remaining = maxBytes * 2
+  const collect = (scope: Scope, firstOnly: boolean) => {
+    for (const doc of scope.docs) {
+      if (mcpOnly || doc.linked) continue
+      for (const row of doc.entries) {
+        const bytes = row.contentBytes + Buffer.byteLength(row.title) + 8
+        if (bytes > maxBytes || bytes > remaining || candidates.includes(row)) continue
+        eligible.add(doc)
+        candidates.push(row)
+        remaining -= bytes
+        if (firstOnly) return
+      }
     }
   }
-  return lines.join('\n') + '\n'
+  // Give both a project exception and a global default a chance before filling the budget.
+  for (const scope of priority.slice(0, 2)) collect(scope, true)
+  for (const scope of priority) collect(scope, false)
+  loadContents(db, candidates)
+  const selected = new Set<RoutedEntry>()
+  const bodySections = sections.map(scope => ({ ...scope, docs: scope.docs.filter(doc => eligible.has(doc)) }))
+  const render = () => {
+    const blocks = [...lines]
+    for (const scope of bodySections) {
+      const docs = scope.docs.filter(doc => doc.entries.some(row => selected.has(row)))
+      if (!docs.length) continue
+      blocks.push(scope.heading)
+      if (scope.heading === '## 全局') blocks.push(globalNote)
+      for (const doc of docs) {
+        const rows = doc.entries.filter(row => selected.has(row))
+        blocks.push('### ' + boundedLabel(doc.title, 96), ...entryBlocks(rows).join('\n\n').split(/\r\n?|\n/))
+      }
+    }
+    return blocks
+  }
+  for (const row of candidates) {
+    selected.add(row)
+    if (!fits(render())) selected.delete(row)
+  }
+  const result = render()
+  let linked = false
+  for (const scope of sections) {
+    const reference = scope.heading.startsWith('### ')
+    const heading = [...(reference && !linked ? [linkedHeading] : []), scope.heading]
+    if (scope.heading === '## 全局') heading.push(globalNote)
+    const hasBody = scope.docs.some(doc => doc.entries.some(row => selected.has(row)))
+    const omitted = scope.docs.filter(doc => doc.entries.some(row => !selected.has(row)))
+    if (!omitted.length) continue
+    const navigation = hasBody ? ['### 更多条目'] : heading
+    const hints: string[] = []
+    for (const doc of omitted) {
+      if (!fits([...result, ...navigation, ...hints, '- x'])) break
+      const label = boundedLabel(doc.title, 96)
+      const titles = doc.entries.filter(row => !selected.has(row)).slice(0, 3)
+        .map(({ title }) => boundedLabel(briefText(title, 32), HINT_MAX_BYTES))
+      const hint = '- ' + label + '：' + titles.join('、')
+      if (fits([...result, ...navigation, ...hints, hint])) hints.push(hint)
+      else if (fits([...result, ...navigation, ...hints, '- ' + label])) hints.push('- ' + label)
+    }
+    if (!hints.length) continue
+    const start = hasBody ? result.indexOf(scope.heading) : -1
+    const next = hasBody ? result.findIndex((line, index) => index > start && line.startsWith('## ')) : -1
+    result.splice(next < 0 ? result.length : next, 0, ...navigation, ...hints)
+    if (reference) linked = true
+  }
+  return result.join('\n') + '\n'
 }
 
 export function renderFiles(db: DB, ctx: Context, dir: string, bindingId: string, machine: MachineSnapshot): Map<string, Buffer> {

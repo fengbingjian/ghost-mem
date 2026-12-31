@@ -203,7 +203,7 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
     'ghostmem:init-v1:start',
   )
 
-  link()
+  node([cli, 'link', project, '--mode', 'full'])
   const claude = json(claudeHooks).hooks
   const geminiHooks = json(gemini).hooks
   const codex = json(codexHooks).hooks
@@ -223,6 +223,7 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
   expect(Object.keys(codex).sort()).toEqual([
     'PreCompact',
     'SessionEnd',
+    'SessionStart',
     'Stop',
   ])
   const task = claude.UserPromptSubmit[0].hooks[0].command
@@ -287,6 +288,33 @@ test('client init dry-run, installation, and uninstall preserve Claude, Gemini, 
   )
 }, 15_000)
 
+test('startup hooks deliver complete portable bodies and reject unsafe envelopes across client protocols', () => {
+  node([cli, 'link', project, '--mode', 'full'])
+  node([cli, 'add', '--category', 'preferences', '--title', 'Work habits', '--content', 'Check approval before deployment.'])
+  node([cli, 'add', '--category', 'preferences', '--title', 'Oversize', '--content', 'Partial rule'.repeat(600)])
+  const start = { hook_event_name: 'SessionStart', cwd: project }
+  for (const source of ['claude-code', 'gemini-cli', 'codex-cli', 'zcode', 'cursor', 'vscode', 'antigravity']) {
+    const run = (input: unknown) => {
+      const result = node([cli, 'inject', '--source', source], input)
+      expect(result.stderr).toBe('')
+      return result.stdout
+    }
+    const raw = run(start)
+    const output = source === 'claude-code' ? {} : JSON.parse(raw)
+    const context = source === 'claude-code' ? raw : output.hookSpecificOutput?.additionalContext ?? output.additionalContext ??
+      output.additional_context ?? output.injectSteps?.[0]?.systemMessage.systemMessage
+    expect(context).toContain('Check approval before deployment.')
+    expect(context).not.toContain('Partial rule')
+    expect(context).toContain('<ghostmem_context readonly="true">')
+    expect(run({ ...start, cwd: '/' })).not.toContain('Check approval')
+    expect(run({ ...start, cwd: userHome })).not.toContain('Check approval')
+    expect(run({ ...start, cwd: 'relative' })).not.toContain('Check approval')
+    expect(run({ ...start, extra: 'x'.repeat(65536) })).not.toContain('Check approval')
+  }
+  node([cli, 'config', 'set', 'hooks.agents.zcode', 'false'])
+  expect(JSON.parse(node([cli, 'inject', '--source', 'zcode'], start).stdout)).toEqual({})
+}, 30_000)
+
 test('Claude task recall upgrades existing hooks and injects only portable project rules and procedures', () => {
   const settings = join(userHome, '.claude', 'settings.json')
   const init = [cli, 'init', '--agents', 'claude']
@@ -318,6 +346,7 @@ test('Claude task recall upgrades existing hooks and injects only portable proje
   try {
     db.prepare("INSERT INTO meta(key,value) VALUES('pending_workspace_import','pending')").run()
     expect(run()).toBe('')
+    expect(node([cli, 'inject', '--source', 'claude-code', '--cwd', project]).stdout).toBe('')
     db.prepare("DELETE FROM meta WHERE key='pending_workspace_import'").run()
   } finally { db.close() }
   const text = run()

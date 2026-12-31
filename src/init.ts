@@ -17,6 +17,7 @@ import { commitClientChanges, listClientBackups, readClientFile, restoreClientBa
 import { globalInstructionsInstalled, inspectProjectAgentsMd, instructionSnippet, instructionSnippetFor, planGlobalInstructions, planProjectInstructions, projectInstructionPaths, projectInstructionToggles, selectProjectBindings, type BindingToggle } from './client-instructions.js'
 import { hash } from './util.js'
 import { recoverPendingImport } from './bundle/recovery.js'
+import { dshBlock, dshInstalled, dshPatch, dshProfile, dshProfiles, pluginChange, pluginInstalled } from './client-plugins.js'
 
 export { inspectProjectAgentsMd, instructionSnippet, instructionSnippetFor, listClientBackups }
 
@@ -30,17 +31,19 @@ const allAgents = [
   'cursor',
   'vscode',
   'claude-desktop',
+  'deepseek-harness',
 ] as const
 type Agent = (typeof allAgents)[number]
 export const isAgentId = (value: string): value is Agent => allAgents.some((agent) => value === agent)
 export const instructionModes = ['global', 'project', 'both', 'none'] as const
 export type InstructionMode = (typeof instructionModes)[number]
-type HookAgent = (typeof defaultAgents)[number]
+type CaptureAgent = (typeof defaultAgents)[number]
 type Options = {
   agents?: string
   dryRun?: boolean
   uninstall?: boolean
   experimentalHooks?: boolean
+  copilotHooks?: boolean
   instructions?: InstructionMode
   project?: string
   removeInstructions?: boolean
@@ -65,8 +68,10 @@ type ClientConfig = {
   localBinary?: string
   configDir: string
   mcpPath: string
-  format: JsonMcpFormat | 'toml'
+  format: JsonMcpFormat | 'toml' | 'dsh'
   hooksPath?: string
+  manifestPath?: string
+  pluginPath?: string
   globalInstructionsPath?: string
 }
 type SettingsChange = { path: string; before: FileChange['before']; original: string | undefined }
@@ -87,8 +92,10 @@ const aliases = new Map<string, Agent>([
   ['cursor', 'cursor'],
   ['vscode', 'vscode'],
   ['claude-desktop', 'claude-desktop'],
+  ['dsh', 'deepseek-harness'],
+  ['deepseek-harness', 'deepseek-harness'],
 ])
-const captureEvents: Record<HookAgent, string[]> = {
+const captureEvents: Record<CaptureAgent, string[]> = {
   'claude-code': ['Stop', 'PreCompact', 'SessionEnd'],
   'gemini-cli': ['AfterAgent', 'PreCompress', 'SessionEnd'],
   'codex-cli': ['Stop', 'PreCompact', 'SessionEnd'],
@@ -106,7 +113,7 @@ function selectedAgents(raw: string | undefined): readonly Agent[] {
         const agent = aliases.get(name.trim().toLowerCase())
         if (!agent)
           throw Error(
-            'Unknown agent. Choose claude, gemini, codex, opencode, pi, zcode, agy, antigravity, cursor, vscode, claude-desktop, or all.',
+            'Unknown agent. Choose claude, gemini, codex, opencode, pi, zcode, agy, antigravity, cursor, vscode, claude-desktop, dsh, or all.',
           )
         return agent
       }),
@@ -260,19 +267,77 @@ function hookOwnership(hook: unknown): 'owned' | 'edited' | undefined {
     : 'edited'
 }
 
+function setSessionHook(doc: JsonMap, agent: 'zcode' | 'cursor' | 'vscode' | 'antigravity', node: string, cli: string, uninstall: boolean) {
+  const container = agent === 'antigravity' ? 'ghostmem' : 'hooks'
+  if (uninstall && !doc[container]) return
+  const hooks = object(doc[container] ?? {}, container)
+  const zcode = agent === 'zcode'
+  const events = zcode ? object(hooks.events ?? {}, 'hooks.events') : hooks
+  const key = agent === 'cursor' || agent === 'vscode' ? 'sessionStart' : 'SessionStart'
+  const entries = events[key] ?? []
+  if (!Array.isArray(entries)) throw Error('Expected a session start hook array')
+  const args = [cli, 'inject', '--source', agent]
+  const command = hookCommand({ command: node, args })
+  let createdHooks = doc.hooks === undefined
+  const digest = (command: string, args: string[], created: boolean) => hash(JSON.stringify([command, args, created]))
+  function ownership(value: unknown) {
+    if (agent === 'cursor' && value && typeof value === 'object') {
+      const status = hookOwnership({ type: 'command', ...value })
+      return status && Object.keys(value).length !== 1 ? 'edited' : status
+    }
+    if (!zcode) return hookOwnership(value)
+    const hook = value as { type?: string; command?: string; args?: string[] } | null
+    if (!Array.isArray(hook?.args) || hook.args.at(-2) !== '--owner') return
+    const original = hook.args.slice(0, -2)
+    if (original[1] !== 'inject' || original[3] !== agent) return
+    if (typeof hook.command !== 'string' || Object.keys(hook).length !== 3 || hook.type !== 'process') return 'edited'
+    const signature = hook.args.at(-1)
+    if (signature === digest(hook.command, original, true)) createdHooks = true
+    return signature === digest(hook.command, original, createdHooks) ? 'owned' : 'edited'
+  }
+  let installed = false
+  const groups = entries.flatMap((entry: JsonMap) => {
+    const list = zcode ? entry?.hooks : [entry]
+    if (!Array.isArray(list)) return [entry]
+    const remaining = list.filter(hook => ownership(hook) !== 'owned')
+    if (remaining.some(hook => ownership(hook) === 'edited')) installed = true
+    if (remaining.length === list.length) return [entry]
+    if (!zcode) return []
+    if (!uninstall && !installed) {
+      const index = list.findIndex(hook => ownership(hook) === 'owned')
+      remaining.splice(index, 0, { type: 'process', command: node, args: [...args, '--owner', digest(node, args, createdHooks)] })
+      installed = true
+    }
+    return remaining.length || Object.keys(entry).length > 1 ? [{ ...entry, hooks: remaining }] : []
+  })
+  if (!uninstall && !installed) {
+    const next = zcode ? { type: 'process', command: node, args: [...args, '--owner', digest(node, args, createdHooks)] }
+      : agent === 'cursor' ? { command: command.command } : command
+    groups.push(zcode ? { hooks: [next] } : next)
+  }
+  if (groups.length) events[key] = groups
+  else if (entries.length) delete events[key]
+  if (!uninstall) {
+    if (zcode) {
+      hooks.events = events
+      if (createdHooks && doc.hooks === undefined) hooks.enabled = true
+    } else if (agent === 'cursor' || agent === 'vscode') doc.version ??= 1
+    doc[container] = hooks
+  } else if (zcode && createdHooks && Object.keys(events).length === 0 && Object.keys(hooks).length === 2 && hooks.enabled === true) {
+    delete doc.hooks
+  }
+}
+
 function setHooks(
   doc: JsonMap,
-  agent: HookAgent,
+  agent: CaptureAgent,
   node: string,
   cli: string,
   uninstall: boolean,
 ) {
   if (doc.hooks === undefined && uninstall) return
   const hooks = doc.hooks === undefined ? {} : object(doc.hooks, 'hooks')
-  const events =
-    agent === 'codex-cli'
-      ? captureEvents[agent]
-      : ['SessionStart', ...(agent === 'claude-code' ? ['UserPromptSubmit'] : []), ...captureEvents[agent]]
+  const events = ['SessionStart', ...(agent === 'claude-code' ? ['UserPromptSubmit'] : []), ...captureEvents[agent]]
   for (const event of events) {
     const old = hooks[event]
     if (old !== undefined && !Array.isArray(old))
@@ -512,7 +577,7 @@ function hasGhostMemHook(value: unknown): boolean {
       /(^|[/\\])hook-entry\.js(\s|$)/.test(value) ||
       /\bghostmem\b[\s\S]*\binject\b/.test(value)
     )
-  if (Array.isArray(value)) return value.some(hasGhostMemHook)
+  if (Array.isArray(value)) return (value[1] === 'inject' && value[3] === 'zcode' && value.at(-2) === '--owner') || value.some(hasGhostMemHook)
   if (value && typeof value === 'object')
     return Object.values(value).some(hasGhostMemHook)
   return false
@@ -520,7 +585,7 @@ function hasGhostMemHook(value: unknown): boolean {
 
 function jsonHasGhostMemHook(path: string): boolean {
   const doc = readJsonReadonly(path)
-  return !!doc && doc.hooks !== undefined && hasGhostMemHook(doc.hooks)
+  return !!doc && hasGhostMemHook(doc.hooks ?? doc.ghostmem)
 }
 
 function jsonHasGhostMemMcp(path: string, format: JsonMcpFormat): boolean {
@@ -585,6 +650,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
   const cursorDir = join(userHome, '.cursor')
   const vscodeDir = join(desktopConfig, 'Code', 'User')
   const claudeDesktopDir = join(desktopConfig, 'Claude')
+  const dshDir = dshProfile()
   return {
     'claude-code': {
       name: 'Claude Code',
@@ -623,6 +689,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       localBinary: join(userHome, '.opencode', 'bin', 'opencode'),
       configDir: dirname(opencodeConfig),
       mcpPath: opencodeConfig,
+      pluginPath: join(dirname(opencodeConfig), 'plugins', 'ghostmem.js'),
       globalInstructionsPath: join(dirname(opencodeConfig), 'AGENTS.md'),
       format: 'opencode',
     },
@@ -632,6 +699,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       binaries: ['pi'],
       configDir: piDir,
       mcpPath: join(piDir, 'mcp.json'),
+      pluginPath: join(piDir, 'extensions', 'ghostmem.js'),
       globalInstructionsPath: join(piDir, 'AGENTS.md'),
       format: 'mcp-servers',
     },
@@ -641,6 +709,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       binaries: ['zcode'],
       configDir: zcodeDir,
       mcpPath: join(zcodeDir, 'cli', 'config.json'),
+      hooksPath: join(zcodeDir, 'cli', 'config.json'),
       globalInstructionsPath: join(zcodeDir, 'AGENTS.md'),
       format: 'zcode',
     },
@@ -651,6 +720,8 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       localBinary: join(userHome, '.local', 'bin', 'agy'),
       configDir: agyDir,
       mcpPath: join(agyDir, 'mcp_config.json'),
+      hooksPath: join(agyDir, 'plugins', 'ghostmem', 'hooks.json'),
+      manifestPath: join(agyDir, 'plugins', 'ghostmem', 'plugin.json'),
       globalInstructionsPath: join(geminiDir, 'GEMINI.md'),
       format: 'mcp-servers',
     },
@@ -660,6 +731,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       binaries: ['cursor'],
       configDir: cursorDir,
       mcpPath: join(cursorDir, 'mcp.json'),
+      hooksPath: join(cursorDir, 'hooks.json'),
       format: 'mcp-servers',
     },
     vscode: {
@@ -668,6 +740,7 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       binaries: ['code'],
       configDir: vscodeDir,
       mcpPath: join(vscodeDir, 'mcp.json'),
+      hooksPath: resolve(process.env.COPILOT_HOME || join(userHome, '.copilot'), 'hooks', 'ghostmem.json'),
       globalInstructionsPath: join(vscodeDir, 'prompts', 'ghostmem.instructions.md'),
       format: 'vscode',
     },
@@ -679,10 +752,17 @@ function clientConfigs(): Record<Agent, ClientConfig> {
       mcpPath: join(claudeDesktopDir, 'claude_desktop_config.json'),
       format: 'mcp-servers',
     },
+    'deepseek-harness': {
+      name: 'DeepSeek Harness', alias: 'dsh', binaries: ['dsh'],
+      localBinary: '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+      configDir: dshDir, mcpPath: join(dshDir, 'cordis.patch.yml'),
+      pluginPath: join(dshDir, 'ghostmem.mjs'), format: 'dsh',
+    },
   }
 }
 
-function isMcpInstalled({ format, mcpPath }: ClientConfig) {
+function isMcpInstalled({ format, mcpPath, pluginPath }: ClientConfig) {
+  if (format === 'dsh') return pluginInstalled(pluginPath!) && dshInstalled(mcpPath)
   return format === 'toml' ? tomlHasGhostMemMcp(mcpPath) : jsonHasGhostMemMcp(mcpPath, format)
 }
 
@@ -706,6 +786,7 @@ export function detectClients(): DetectedAgent[] {
       mcpPath,
       format,
       hooksPath,
+      pluginPath,
       globalInstructionsPath,
     } = configs[id]
     const binaryFound =
@@ -718,17 +799,19 @@ export function detectClients(): DetectedAgent[] {
       binaryFound,
       configDirExists,
       detected: binaryFound || configDirExists,
-      supportsHooks: hooksPath !== undefined,
+      supportsHooks: !!(hooksPath || pluginPath),
       mcpPath,
-      hooksPath,
+      hooksPath: hooksPath ?? pluginPath,
       globalInstructionsPath,
       globalInstructionsInstalled: !!globalInstructionsPath && globalInstructionsInstalled(globalInstructionsPath),
       backupsCount: listClientBackups(id).length,
-      hooksInstalled: hooksPath !== undefined && jsonHasGhostMemHook(hooksPath),
+      hooksInstalled: pluginPath ? pluginInstalled(pluginPath) && (format !== 'dsh' || dshInstalled(mcpPath))
+        : hooksPath !== undefined && jsonHasGhostMemHook(hooksPath),
       mcpInstalled: isMcpInstalled(configs[id]),
       installCommand: `ghostmem init --agents ${alias}`,
       mcpSnippet:
-        format === 'toml'
+        format === 'dsh' ? { yaml: dshBlock }
+          : format === 'toml'
           ? { toml: tomlMcpBody(mcp) }
           : format === 'zcode'
             ? { mcp: { servers: { ghostmem: jsonMcpEntry(mcp, format) } } }
@@ -747,6 +830,7 @@ export function inspectClients(opts: Options = {}, snap?: ConfigSnapshot, db?: D
 
 function planClientChanges(opts: Options, snap: ConfigSnapshot | undefined, warn: (message: string) => void, db?: DB, inspecting = false): FileChange[] {
   const agents = selectedAgents(opts.agents)
+  if (opts.copilotHooks && !agents.includes('vscode')) throw Error('--copilot-hooks requires --agents vscode')
   const configs = clientConfigs()
   const { command: node, args: [cli] } = installedMcpCommand()
   const uninstall = opts.uninstall === true
@@ -764,17 +848,66 @@ function planClientChanges(opts: Options, snap: ConfigSnapshot | undefined, warn
   const json = (path: string, fn: (doc: JsonMap) => void) => add(jsonChange(readSettings(path), fn, inspecting))
   const globalPaths = new Set<string>()
   for (const agent of agents) {
-    const { mcpPath, format, hooksPath, globalInstructionsPath } = configs[agent]
-    if (format === 'toml') {
+    const { mcpPath, format, hooksPath, pluginPath, manifestPath, globalInstructionsPath } = configs[agent]
+    if (agent === 'pi' || agent === 'opencode' || agent === 'deepseek-harness') {
+      const plugin = pluginChange(pluginPath!, agent, node, cli, uninstall, warn)
+      if (agent === 'deepseek-harness') {
+        const profile = process.env.GHOSTMEM_DSH_PROFILE
+        if (profile && profile !== 'desktop' && profile !== 'web') throw Error('Choose desktop or web for GHOSTMEM_DSH_PROFILE')
+        if (readClientFile(pluginPath!) && !pluginInstalled(pluginPath!)) continue
+        const patch = dshPatch(mcpPath, uninstall, warn)
+        if (patch) changes.push(patch)
+        else if (!dshInstalled(mcpPath) && (!uninstall || readClientFile(mcpPath)?.data.includes('ghostmem.mjs'))) continue
+      }
+      if (plugin) changes.push(plugin)
+    }
+    if (format === 'dsh') {
+      if (!uninstall) warn('DeepSeek Harness loads GhostMem per agent. Restart the selected profile to activate it.')
+    } else if (format === 'toml') {
       const current = readSettings(mcpPath)
       add({ ...current, contents: tomlMcp(current.original ?? '', mcp, warn) })
-      if (hooksPath && (installCodexHooks || uninstall))
+      if (hooksPath && (installCodexHooks || uninstall)) {
         json(hooksPath, (doc) => setHooks(doc, 'codex-cli', node, cli, uninstall))
+        if (!uninstall && changes.some(change => change.path === hooksPath))
+          warn('Review and trust the GhostMem hooks in Codex with /hooks.')
+      }
     } else {
       if (agent === 'claude-code' && hooksPath)
         json(hooksPath, (doc) => setHooks(doc, agent, node, cli, uninstall))
+      if (agent === 'antigravity' && hooksPath && manifestPath) {
+        const manifest = Buffer.from(JSON.stringify({ name: 'ghostmem', displayName: 'GhostMem', description: 'GhostMem session context' }, null, 2) + '\n')
+        const before = readClientFile(manifestPath)
+        const installed = before?.data.equals(manifest)
+        const settings = readSettings(hooksPath)
+        if (!installed && (before || settings.before)) warn('GhostMem preserved an existing Antigravity plugin.')
+        else if (installed || !uninstall) {
+          const hook = jsonChange(settings, doc => setSessionHook(doc, agent, node, cli, uninstall), inspecting)
+          if (uninstall && (!settings.before || (hook.contents !== settings.original && isDeepStrictEqual(JSON.parse(hook.contents), { ghostmem: {} })))) {
+            changes.push({ path: manifestPath, before, after: undefined })
+            if (settings.before) changes.push({ path: hooksPath, before: settings.before, after: undefined })
+          } else {
+            if (!installed) changes.push({ path: manifestPath, before, after: manifest })
+            add(hook)
+          }
+        }
+      }
+      if (agent === 'cursor' && hooksPath)
+        json(hooksPath, (doc) => setSessionHook(doc, agent, node, cli, uninstall))
+      if (agent === 'vscode' && hooksPath && (opts.copilotHooks || uninstall)) {
+        const settings = readSettings(hooksPath)
+        const hook = jsonChange(settings, doc => setSessionHook(doc, agent, node, cli, uninstall), inspecting)
+        if (uninstall && settings.before && hook.contents !== settings.original && isDeepStrictEqual(JSON.parse(hook.contents), { version: 1, hooks: {} }))
+          changes.push({ path: hooksPath, before: settings.before, after: undefined })
+        else add(hook)
+      }
       json(mcpPath, (doc) => {
         if (agent === 'gemini-cli') setHooks(doc, agent, node, cli, uninstall)
+        if (agent === 'zcode') {
+          const hooks = doc.hooks as JsonMap | undefined
+          if (!uninstall && hooks && hooks.enabled === undefined)
+            warn('ZCode hooks.enabled is unset. Review existing hooks before enabling them in ZCode.')
+          setSessionHook(doc, agent, node, cli, uninstall)
+        }
         setJsonMcp(doc, mcp, format, warn)
       })
     }
@@ -788,7 +921,7 @@ function planClientChanges(opts: Options, snap: ConfigSnapshot | undefined, warn
         } else {
           changes.push(planGlobalInstructions(globalInstructionsPath, !uninstall, agent === 'vscode', language))
         }
-      } else if (!globalInstructionsPath && !uninstall) {
+      } else if (!globalInstructionsPath && !uninstall && format !== 'dsh') {
         warn(`${configs[agent].name} uses the built-in MCP wake-up guidance. Project AGENTS.md is also available in project mode.`)
       }
     }
@@ -809,6 +942,17 @@ function latest(snap?: ConfigSnapshot) {
   const current = snapshot()
   if (snap.hash !== current.hash) throw Object.assign(Error('GhostMem project bindings changed'), { code: 'CONFLICT' })
   return current
+}
+
+export function installCopilotHook() {
+  return coordinated(() => {
+    const config = clientConfigs().vscode
+    if (!isMcpInstalled(config)) throw Error('Connect VS Code before enabling the shared Copilot hook')
+    const { command: node, args: [cli] } = installedMcpCommand()
+    const settings = readSettings(config.hooksPath!)
+    const hook = jsonChange(settings, doc => setSessionHook(doc, 'vscode', node, cli, false), false)
+    return commitClientChanges('vscode', 'install', [{ path: hook.path, before: hook.before, after: Buffer.from(hook.contents) }])
+  })
 }
 
 export function setupClients(opts: Options, snap?: ConfigSnapshot, db?: DB) {
@@ -893,8 +1037,9 @@ export function configureClientInstructions(agentId: Agent | 'project', opts: { 
 export function rollbackClientBackup(backupId: string, snap?: ConfigSnapshot) {
   return coordinated(() => {
     const config = latest(snap)
-    const paths = Object.values(clientConfigs()).flatMap(({ mcpPath, hooksPath, globalInstructionsPath }) =>
-      [mcpPath, hooksPath, globalInstructionsPath].filter((path) => path !== undefined))
+    const paths = Object.values(clientConfigs()).flatMap(({ mcpPath, hooksPath, pluginPath, manifestPath, globalInstructionsPath }) =>
+      [mcpPath, hooksPath, pluginPath, manifestPath, globalInstructionsPath].filter((path) => path !== undefined))
+    for (const directory of dshProfiles()) paths.push(join(directory, 'cordis.patch.yml'), join(directory, 'ghostmem.mjs'))
     if (config) paths.push(...projectInstructionPaths(config))
     return restoreClientBackup(backupId, new Set(paths), config ? configPath : undefined)
   })

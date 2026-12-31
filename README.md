@@ -11,14 +11,14 @@ Git-zero-intrusion, cross-project layered memory for coding agents. GhostMem sto
 ## Features
 
 - **Layered Memory (L0–L3)**:
-  - **L0**: Compact navigation index (`.memory/index.md` and live `ghostmem inject`)
+  - **L0**: Compact navigation index (`.memory/index.md`)
   - **L1 (`core`)**: Confirmed long-term rules, architecture constraints, and contracts projected into `.memory/project/` and `.memory/groups/<slug>/`
   - **L2 (`episodic`)**: Deterministic session summaries and tactical debugging notes searchable via MCP
   - **L3 (`transcript`)**: Incrementally archived, denoised, secret-redacted conversation logs
 - **Project + Group Scopes**: Keep project memory isolated while sharing cross-repo contracts, glossaries, and pitfalls via Groups. Nested Git repositories and submodules stay isolated by default; worktrees are handled natively.
 - **Git Zero-Intrusion**: Uses repo-local `.git/info/exclude` (root-anchored, worktree-safe) and optional `.ignore` / `.rgignore` so `git status` stays clean and pre-existing user files are never overwritten or hidden.
 - **Shared Public Templates**: Reusable L1 memory packs referenced live by global, group, or project scopes (`ghostmem template ...`, `ghostmem add --template`). Four built-in Chinese presets (frontend, backend, API design, engineering basics) embed in the referencing scope’s category and topic documents. Edits update projections, injection and MCP.
-- **MCP + 10 Agent Clients**. GhostMem provides six stdio MCP tools, workspace isolation through `AccessBoundary`, lightweight capture hooks, and fenced `SessionStart` injection. Supported clients are Claude Code, Gemini CLI, Codex CLI, OpenCode, Pi, ZCode, Antigravity, Cursor, VS Code, and Claude Desktop.
+- **11 clients**. GhostMem provides six stdio MCP tools with project-scoped access. Supported startup hooks and plugins supply core memory bodies. Claude Code, Gemini CLI and Codex CLI also support lightweight transcript capture.
 - **Zero-Daemon Resilient**: Optional lightweight background daemon (`ghostmem daemon`), while CLI, MCP, hooks, and manual `ghostmem flush` work completely without the daemon.
 - **Portable + Machine-Local Memory**: Every memory combines a scope with an orthogonal `portable` or `machine` locality; a hardened standalone local dashboard (`ghostmem ui`) groups navigation into Overview, Memory Center (Memories, Search Test, Review, Public Templates, Sessions), Workspace (Projects, Groups), and System (Agent Access, Settings).
 
@@ -82,7 +82,7 @@ Registration uses the MCP connection’s launch directory, explicit `--cwd` / `G
 
 - **`full`**: Projects read-only Markdown into `.memory/`, writes root-anchored rules into local `info/exclude`, and—when safe—creates a GhostMem-owned `.ignore` (or ripgrep-only `.rgignore`) so search tools can index `.memory/`.
 - **`projection-only`**: Projects `.memory/` and updates local `info/exclude`, skipping the search override file.
-- **`mcp-only`**: Writes zero files into the repository; memories work through MCP and hooks only.
+- **`mcp-only`**: Writes zero files into the repository; use MCP for memory access.
 
 ### Index Model & Projection Structure
 
@@ -127,7 +127,7 @@ The index shows global defaults, current project, groups, direct read-only links
 
 Search, previews and draft predictions use the same plan. The canonical path for an embedded entry is `index.md`. External rows show a path, a readable label and up to five title hints per scope as space permits. The limits are `projection.index_max_lines` (40–500, default 200) and `projection.index_max_bytes` (2048–32768, default 12288). GhostMem reserves paths before keywords and signals omitted documents. Workspace bundles preserve the receiving machine's policy.
 
-`ghostmem inject` queries portable entries only, including those from direct links. The live view shows scope and title hints, with an index pointer or an MCP-only notice. The complete safety wrapper fits within 120 lines and 5700 bytes.
+`ghostmem inject` reads active portable core entries from the database. Startup injection selects current project preferences and conventions first, then authorized global defaults, groups and templates. Entries fit as whole bodies. Use the index or `memory_search` for omitted details. Direct links provide navigation only. Automatic injection skips `mcp-only` bindings. Manual injection shows an MCP notice there. The read-only lookup has a 300 ms budget and the fenced output fits within 120 lines and 5700 bytes.
 
 Claude Code also recalls up to two project rules and two procedures on `UserPromptSubmit`. Run `ghostmem init --agents claude` again to register this hook on existing installs. It reads the prompt locally, looks up active portable core entries in the current project and skips oversized entries. It skips `mcp-only` bindings and respects the existing hook switches. Use MCP for missing details or past conversations.
 
@@ -200,7 +200,7 @@ Open **系统 > Agent 接入** in `ghostmem ui`.
 1. **Choose one instruction mode.** `global` (recommended and default) adds a short guide to each connected Agent’s global instruction file, leaving project files untouched. `project` maintains a marked block in the root `AGENTS.md` of every linked project with projection enabled. It adds the project and group names to the six shared instructions used by global guides and MCP initialization. GhostMem rewrites the block only when its bytes change and adds new `AGENTS.md` files to Git’s local exclude list when safe across worktrees. Both modes use the same bilingual source: agents read `.memory/index.md` first, check project preferences and conventions before workflows, and reuse sufficient context without repeating searches, use `memory_search` when local results are insufficient or the project is `mcp-only`, specify `layers: ["transcript"]` for past conversations, and use GhostMem MCP for all saves and revisions, and never create, edit or delete `.memory/` files directly. Archival and deletion remain explicit user actions in the CLI or Web dashboard.
 2. **Turn on access for the Agents you use.** GhostMem configures MCP, supported Hooks, and the selected instructions. Cursor and Claude Desktop receive the built-in MCP guidance in global mode. Turning access off removes GhostMem’s entries. Gemini CLI and Antigravity keep their shared instruction block while either remains connected.
 
-The CLI uses the same `integration.instruction_mode` setting. Omit `--agents` to select Claude Code, Gemini CLI, and Codex CLI, or use `all` for all ten. Setup accepts strict JSON and uses absolute paths for Hooks. Use `ghostmem init --instructions global` or `ghostmem init --instructions project` to select the instruction mode during setup.
+The CLI uses the same `integration.instruction_mode` setting. Omit `--agents` to select Claude Code, Gemini CLI, and Codex CLI, or use `all` for all eleven. Setup accepts strict JSON and uses absolute paths for Hooks. Use `ghostmem init --instructions global` or `ghostmem init --instructions project` to select the instruction mode during setup.
 
 ```sh
 ghostmem config get integration.instruction_mode
@@ -218,16 +218,19 @@ Setup, removal, and instruction changes save the affected files under `~/.ghostm
 | --- | --- |
 | **Claude Code** | MCP user settings, fenced `SessionStart` and `UserPromptSubmit` injection, silent `Stop` / `PreCompact` / `SessionEnd` capture with project JSONL transcripts |
 | **Gemini CLI** | MCP, JSON `SessionStart` (`additionalContext`), `{}` capture responses (`AfterAgent` / `PreCompress` / `SessionEnd`); accepts `~/.gemini/tmp/**/chats/*.json` snapshots and degrades to manual `ingest` when transcript paths are missing |
-| **Codex CLI** | MCP TOML configuration and native capture Hooks (experimental), plus manual `ghostmem ingest` |
-| **OpenCode** | MCP entry written to `opencode.json` (`mcp.<name>` local command format); global instructions at `~/.config/opencode/AGENTS.md` (verified against local `opencode v2.6.0`) |
-| **Pi** | MCP entry written to `~/.pi/agent/mcp.json` (`mcpServers.<name>`); global instructions at `~/.pi/agent/AGENTS.md` (respects `PI_CODING_AGENT_DIR`) |
-| **ZCode** | MCP entry written to `~/.zcode/cli/config.json` (`mcp.servers.<name>` `stdio` format); global instructions at `~/.zcode/AGENTS.md` (respects `ZCODE_HOME`) |
-| **Antigravity (`agy`)** | MCP configuration at `~/.gemini/config/mcp_config.json` |
-| **Cursor** | MCP configuration at `~/.cursor/mcp.json` |
-| **VS Code** | MCP configuration at VS Code User `mcp.json` (`servers.<name>` format) |
-| **Claude Desktop** | MCP configuration at `claude_desktop_config.json` |
+| **Codex CLI** | MCP in TOML, `SessionStart` injection and experimental capture hooks. Use `--experimental-hooks` with an explicit instruction mode. Review and trust the installed hook in Codex via `/hooks`. |
+| **OpenCode** | MCP in `opencode.json` and `plugins/ghostmem.js` for OpenCode 2 session context. |
+| **Pi** | MCP in `~/.pi/agent/mcp.json` and `extensions/ghostmem.js` for each rebuilt system prompt. Respects `PI_CODING_AGENT_DIR`. |
+| **ZCode** | MCP and `hooks.events.SessionStart` in one edit to `~/.zcode/cli/config.json`. Respects `ZCODE_HOME`. |
+| **Antigravity (`agy`)** | MCP in `~/.gemini/config/mcp_config.json` and a startup plugin in `plugins/ghostmem/`. |
+| **Cursor** | MCP in `~/.cursor/mcp.json` and `sessionStart` in `hooks.json`. |
+| **VS Code** | MCP in VS Code User `mcp.json` and a GitHub Copilot hook in `~/.copilot/hooks/ghostmem.json`. Use `ghostmem init --agents vscode --copilot-hooks` to opt in to the shared VS Code and Copilot CLI hook. |
+| **Claude Desktop** | MCP and project instructions. |
+| **DeepSeek Harness** | `ghostmem init --agents dsh` installs a Cordis plugin. Each main agent mounts an independent MCP server and receives context for its session directory. |
 
-Claude Code, Gemini CLI, and Codex CLI support per-agent injection toggles via `hooks.agents.<id>` (`claude-code`, `gemini-cli`, `codex-cli`), editable from **系统 > Agent 接入** or the CLI:
+DeepSeek Harness reuses an installed profile. For a new installation it selects `desktop` when available and otherwise selects `web`. Set `GHOSTMEM_DSH_PROFILE` to choose a profile and `DSH_HOME` to set the root. Restart the client after installation. Re-run `ghostmem init --agents <alias>` to upgrade existing integrations.
+
+Use `hooks.agents.<id>` in **系统 > Agent 接入** or the CLI to control injection. `hooks.enabled` controls all hooks. MCP remains available independently.
 
 ```sh
 ghostmem config set hooks.agents.claude-code false

@@ -448,7 +448,9 @@ test('binding modes, inherited worktrees, index budget and unavailable cleanup',
   expect(task(worktree)).not.toContain('Keep group guidance')
   run('unlink', worktree)
   expect(task(worktree)).toBe('')
-}, 30_000)
+  const hook = spawnSync(process.execPath, [cli, 'inject', '--source', 'zcode', '--cwd', worktree], { cwd: root, env, encoding: 'utf8' })
+  expect(JSON.parse(hook.stdout)).toEqual({})
+}, 90_000)
 
 test('Web API supports selected existing projects in either direction and logical deletion cleans all inbound files', async () => {
   const { a, b, c, d } = fixture()
